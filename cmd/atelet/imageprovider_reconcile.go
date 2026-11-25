@@ -93,15 +93,30 @@ func forEachOverlaySpec(actorsDir string, fn func(actorUID string, spec *imageca
 // under actorsDir record.
 func activeProviderLeases(actorsDir string) ([]*providerclient.ActiveLease, error) {
 	var leases []*providerclient.ActiveLease
-	add := func(leaseID, ref, digest string) {
-		if leaseID != "" {
-			leases = append(leases, &providerclient.ActiveLease{LeaseID: leaseID, ImageRef: ref, ImageDigest: digest})
-		}
-	}
 	err := forEachOverlaySpec(actorsDir, func(_ string, spec *imagecache.OverlaySpec) {
-		add(spec.LeaseID, spec.ImageRef, spec.ImageDigest)
+		if spec.LeaseID != "" {
+			lease := &providerclient.ActiveLease{
+				LeaseID:     spec.LeaseID,
+				ImageRef:    spec.ImageRef,
+				ImageDigest: spec.ImageDigest,
+			}
+			if len(spec.ErofsLayers) > 0 {
+				lease.Form = imageprovider.LayerForm_LAYER_FORM_EROFS
+				lease.ErofsDigests = make([]string, 0, len(spec.ErofsLayers))
+				for _, l := range spec.ErofsLayers {
+					lease.ErofsDigests = append(lease.ErofsDigests, l.Digest)
+				}
+			}
+			leases = append(leases, lease)
+		}
 		for _, v := range spec.ImageVolumes {
-			add(v.LeaseID, v.ImageRef, v.ImageDigest)
+			if v.LeaseID != "" {
+				leases = append(leases, &providerclient.ActiveLease{
+					LeaseID:     v.LeaseID,
+					ImageRef:    v.ImageRef,
+					ImageDigest: v.ImageDigest,
+				})
+			}
 		}
 	})
 	if err != nil {

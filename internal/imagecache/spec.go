@@ -37,6 +37,15 @@ func ImageVolumeMountPath(bundlePath, volumeName string) string {
 // a pre-imagecache atelet) and needs no mount.
 const OverlaySpecFileName = "rootfs-overlay.json"
 
+// ErofsLayer describes one read-only uncompressed EROFS image file exposed on
+// the host (for example via gcfsd FUSE), consumed directly by a runtime that
+// understands EROFS rootfs images (gVisor fsimpl/erofs or Cloud Hypervisor
+// virtio-pmem).
+type ErofsLayer struct {
+	Path   string `json:"path"`
+	Digest string `json:"digest,omitempty"`
+}
+
 // OverlaySpec is the contract between atelet (which cannot mount) and the
 // worker runtimes (which mount the rootfs overlay just before running the
 // workload). The overlay's mountpoint, upperdir, and workdir are always the
@@ -55,13 +64,17 @@ type OverlaySpec struct {
 	// can report the image provider plugin's lease for it after a restart.
 	// Optional: older specs lack it.
 	ImageRef string `json:"imageRef,omitempty"`
-	// LeaseID is the image provider plugin's lease on LowerDirs, which atelet
-	// releases on checkpoint and terminate.
+	// LeaseID is the image provider plugin's lease on LowerDirs or ErofsLayers,
+	// which atelet releases on checkpoint and terminate.
 	LeaseID string `json:"leaseID,omitempty"`
 	// LowerDirs are the image's overlayfs lowerdirs, bottom-most layer first,
 	// the order the image manifest lists them. Consumers reverse this into
 	// overlayfs's top-first lowerdir and use each as it is.
 	LowerDirs []string `json:"lowerDirs,omitempty"`
+	// ErofsLayers are the read-only host EROFS image files for a container
+	// image supplied in LAYER_FORM_EROFS, bottom-most first. Mutually exclusive
+	// with LowerDirs and StoreLayers.
+	ErofsLayers []ErofsLayer `json:"erofsLayers,omitempty"`
 	// StoreLayers are the Store layer directories behind LowerDirs, one per
 	// lowerdir, when the image came from the Store. Each holds its tree under
 	// fs/. The consumer prepares them: it materializes their recorded
@@ -95,14 +108,16 @@ type ImageVolumeOverlay struct {
 	StoreLayers []string `json:"layers,omitempty"`
 }
 
-// Spec versions. On disk, an image records either its Store layers or, when
-// it has none, its lowerDirs. A Store layer's lowerdir is its fs/ tree.
-// Version 1 has no lowerDirs. Version 2 has an image with lowerDirs, such as
-// one the image provider plugin prepared. WriteSpec writes version 1 when it
-// can, so a worker that knows only version 1 keeps working with Store images.
+// Spec versions. On disk, an image records either its Store layers, its
+// lowerDirs, or its erofsLayers. A Store layer's lowerdir is its fs/ tree.
+// Version 1 has no lowerDirs or erofsLayers. Version 2 has lowerDirs, such as
+// one the image provider plugin prepared in LAYER_FORM_DIRS. Version 3 has
+// erofsLayers prepared in LAYER_FORM_EROFS. WriteSpec writes the lowest
+// version that represents the spec so older workers keep working.
 const (
 	specVersionStore     = 1
 	specVersionLowerDirs = 2
+	specVersionErofs     = 3
 )
 
 // storeLowerDirs returns the lowerdirs of Store layers: their fs/ trees.
@@ -124,11 +139,15 @@ func (s OverlaySpec) encoded() OverlaySpec {
 	encode := func(lowerDirs *[]string, storeLayers []string) {
 		if len(storeLayers) > 0 {
 			*lowerDirs = nil
-		} else if len(*lowerDirs) > 0 {
+		} else if len(*lowerDirs) > 0 && s.Version < specVersionLowerDirs {
 			s.Version = specVersionLowerDirs
 		}
 	}
 	encode(&s.LowerDirs, s.StoreLayers)
+	if len(s.ErofsLayers) > 0 {
+		s.ErofsLayers = slices.Clone(s.ErofsLayers)
+		s.Version = specVersionErofs
+	}
 	s.ImageVolumes = slices.Clone(s.ImageVolumes)
 	for i := range s.ImageVolumes {
 		encode(&s.ImageVolumes[i].LowerDirs, s.ImageVolumes[i].StoreLayers)
@@ -136,10 +155,24 @@ func (s OverlaySpec) encoded() OverlaySpec {
 	return s
 }
 
-// decoded fills in the lowerdirs of the spec's Store images.
+// decoded fills in the lowerdirs of the spec's Store images and validates
+// mutual exclusion between Store layers, lowerDirs, and erofsLayers.
 func (s *OverlaySpec) decoded() error {
-	if s.Version != specVersionStore && s.Version != specVersionLowerDirs {
-		return fmt.Errorf("version %d, want %d or %d", s.Version, specVersionStore, specVersionLowerDirs)
+	if s.Version < specVersionStore || s.Version > specVersionErofs {
+		return fmt.Errorf("version %d, want %d..%d", s.Version, specVersionStore, specVersionErofs)
+	}
+	if len(s.ErofsLayers) > 0 {
+		if s.Version < specVersionErofs {
+			return fmt.Errorf("rootfs has erofsLayers in a version %d spec", s.Version)
+		}
+		if len(s.StoreLayers) > 0 || len(s.LowerDirs) > 0 {
+			return errors.New("rootfs combines erofsLayers with Store layers or lowerDirs")
+		}
+		for i, l := range s.ErofsLayers {
+			if l.Path == "" {
+				return fmt.Errorf("erofsLayers[%d] has empty path", i)
+			}
+		}
 	}
 	decode := func(name string, lowerDirs *[]string, storeLayers []string) error {
 		switch {
@@ -172,6 +205,10 @@ func (s *OverlaySpec) decoded() error {
 // while the actor is using them.
 func WriteSpec(bundlePath string, spec *OverlaySpec) error {
 	enc := spec.encoded()
+	if err := enc.decoded(); err != nil {
+		return fmt.Errorf("while validating overlay spec: %w", err)
+	}
+	enc = spec.encoded()
 	spec.Version = enc.Version
 	b, err := json.MarshalIndent(enc, "", "  ")
 	if err != nil {

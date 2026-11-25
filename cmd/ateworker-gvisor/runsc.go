@@ -24,10 +24,12 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/opencontainers/runtime-spec/specs-go"
+	"go.ate.dev/substrate/internal/imagecache"
 	"go.ate.dev/substrate/internal/ocispec"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/sizing"
@@ -115,12 +117,28 @@ func (r *runsc) writeSpec(containerName string) error {
 		}
 		spec = ocispec.Build(ocispec.Options{ActorUID: r.actorUID, ActorDirs: r.actorDirs, Container: r.containers[i]})
 	}
+	var erofsPath, etcFilesDir string
+	if containerName != ocispec.SandboxID {
+		overlaySpec, err := imagecache.ReadSpec(bundlePath)
+		if err != nil {
+			return fmt.Errorf("while reading overlay spec for %q: %w", containerName, err)
+		}
+		if overlaySpec != nil && len(overlaySpec.ErofsLayers) > 0 {
+			if len(overlaySpec.ErofsLayers) != 1 {
+				return fmt.Errorf("container %q has %d EROFS layers; gVisor supports single-layer EROFS images only", containerName, len(overlaySpec.ErofsLayers))
+			}
+			erofsPath = overlaySpec.ErofsLayers[0].Path
+			etcFilesDir = filepath.Join(bundlePath, erofsEtcBindDir, "etc")
+		}
+	}
 	ocispec.ShapeGVisor(spec, ocispec.GVisorOptions{
 		ActorUID:       r.actorUID,
 		ActorDirs:      r.actorDirs,
 		ContainerName:  containerName,
 		DurableVolumes: r.durableVolumes,
 		Size:           r.size,
+		ErofsImagePath: erofsPath,
+		EtcFilesDir:    etcFilesDir,
 	})
 	return ocispec.Save(bundlePath, spec)
 }

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/kata"
+	"go.ate.dev/substrate/internal/imagecache"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 )
 
@@ -239,5 +240,29 @@ func TestBuildVMConfigBalloon(t *testing.T) {
 	}
 	if b, err := json.Marshal(cfg); err != nil || !strings.Contains(string(b), `"balloon":{"size":0,"free_page_reporting":true}`) {
 		t.Errorf("VmConfig JSON = %s, %v; want the balloon section cloud-hypervisor expects", b, err)
+	}
+}
+
+func TestBuildActorContainersRejectsErofs(t *testing.T) {
+	dirs := &ateworkerpb.ActorDirs{OciBundleDir: t.TempDir()}
+	bundle := ociBundlePath(dirs, "app")
+	if err := os.MkdirAll(filepath.Join(bundle, "rootfs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := imagecache.WriteSpec(bundle, &imagecache.OverlaySpec{
+		ImageRef: "example.com/cooked:erofs",
+		ErofsLayers: []imagecache.ErofsLayer{{
+			Path:   "/var/lib/ate/image-plugin-cache/riptide/container_image.img",
+			Digest: "sha256:aaa",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	containers := []*ateworkerpb.Container{{
+		Name:          "app",
+		ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app"}},
+	}}
+	if _, err := (&AteWorkerService{}).buildActorContainers("uid", dirs, containers); err == nil || !strings.Contains(err.Error(), "LAYER_FORM_EROFS") {
+		t.Fatalf("buildActorContainers = %v, want error mentioning LAYER_FORM_EROFS", err)
 	}
 }

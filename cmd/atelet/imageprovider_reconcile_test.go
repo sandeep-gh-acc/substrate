@@ -22,6 +22,7 @@ import (
 	"sync"
 	"testing"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	providermock "github.com/ai-on-gke/image-provider-plugin/client/mock"
 	"github.com/google/go-cmp/cmp"
@@ -78,6 +79,35 @@ func TestReconcileProviderLeases(t *testing.T) {
 	}}
 	if diff := cmp.Diff(want, provider.ReconcileCalls); diff != "" {
 		t.Errorf("ReconcileImages calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestReconcileProviderLeasesErofs(t *testing.T) {
+	actorsDir := t.TempDir()
+	const cooked = "registry.example/cooked:erofs"
+	const erofsDigest = "sha256:fed9206fcd769a5613ee68a86900666007280b8719ecc44bce3e48f785d7e5a6"
+	writeTestBundle(t, actorsDir, "actor-erofs", "main", &imagecache.OverlaySpec{
+		ImageRef:    cooked,
+		ImageDigest: "sha256:ddd",
+		LeaseID:     "actor-erofs/main",
+		ErofsLayers: []imagecache.ErofsLayer{{Path: "/plugin/container_image.img", Digest: erofsDigest}},
+	})
+	provider := providermock.New("riptide")
+	s := &Atelet{imageProvider: provider}
+	if err := s.reconcileProviderLeases(t.Context(), actorsDir); err != nil {
+		t.Fatalf("reconcileProviderLeases: %v", err)
+	}
+	want := [][]*providerclient.ActiveLease{{
+		{
+			LeaseID:      "actor-erofs/main",
+			ImageRef:     cooked,
+			ImageDigest:  "sha256:ddd",
+			Form:         imageprovider.LayerForm_LAYER_FORM_EROFS,
+			ErofsDigests: []string{erofsDigest},
+		},
+	}}
+	if diff := cmp.Diff(want, provider.ReconcileCalls); diff != "" {
+		t.Errorf("ReconcileImages EROFS mismatch (-want +got):\n%s", diff)
 	}
 }
 

@@ -80,6 +80,22 @@ func SetupBundleRootfs(bundlePath string) error {
 		}
 	}
 
+	if len(spec.ErofsLayers) > 0 {
+		for i, l := range spec.ErofsLayers {
+			fi, err := os.Stat(l.Path)
+			if err != nil {
+				return fmt.Errorf("while checking EROFS layer %d (%q): %w", i, l.Path, err)
+			}
+			if !fi.Mode().IsRegular() {
+				return fmt.Errorf("EROFS layer %d (%q) is not a regular file", i, l.Path)
+			}
+		}
+		if err := setupImageVolumes(bundlePath, spec.ImageVolumes); err != nil {
+			return fmt.Errorf("while setting up image volumes: %w", err)
+		}
+		return nil
+	}
+
 	if len(spec.LowerDirs) == 0 {
 		// Degenerate zero-layer image: the empty rootfs dir plus ExtraDirs is
 		// all there is.

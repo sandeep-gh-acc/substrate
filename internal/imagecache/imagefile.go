@@ -47,6 +47,20 @@ func (img *Image) ReadFile(name string) ([]byte, error) {
 	if skip {
 		return nil, fmt.Errorf("image file %q: %w", name, fs.ErrInvalid)
 	}
+	if len(img.ErofsLayers) > 0 {
+		for i := len(img.ErofsLayers) - 1; i >= 0; i-- {
+			b, err := readErofsFile(img.ErofsLayers[i].Path, rel)
+			switch {
+			case err == nil:
+				return b, nil
+			case errors.Is(err, syscall.ENOTDIR):
+				return nil, fmt.Errorf("image file %q: %w", name, fs.ErrNotExist)
+			case !errors.Is(err, fs.ErrNotExist):
+				return nil, fmt.Errorf("image file %q: %w", name, err)
+			}
+		}
+		return nil, fmt.Errorf("image file %q: %w", name, fs.ErrNotExist)
+	}
 	lowerDirs := img.LowerDirs()
 	for i := len(lowerDirs) - 1; i >= 0; i-- {
 		b, err := readLayerFile(lowerDirs[i], rel)

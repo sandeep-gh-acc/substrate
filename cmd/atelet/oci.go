@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	"github.com/google/go-containerregistry/pkg/authn"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -75,9 +76,20 @@ type imageSource struct {
 }
 
 // ensure returns ref's image. A digest ref already in the cache is served from
-// it. If the provider prepares the image, it does so under the lease leaseID,
-// and the Image's LeaseID is set. The caller releases the lease with release.
+// it. If the provider prepares the image, it prefers LAYER_FORM_EROFS when the
+// plugin supports it and falls back to LAYER_FORM_DIRS, under leaseID. The
+// caller releases the lease with release.
 func (s imageSource) ensure(ctx context.Context, ref, leaseID string) (*imagecache.Image, error) {
+	return s.ensureWithForm(ctx, ref, leaseID, true)
+}
+
+// ensureDirs returns ref's image requiring directory-form layers (never EROFS),
+// used for read-only image volumes mounted on the host.
+func (s imageSource) ensureDirs(ctx context.Context, ref, leaseID string) (*imagecache.Image, error) {
+	return s.ensureWithForm(ctx, ref, leaseID, false)
+}
+
+func (s imageSource) ensureWithForm(ctx context.Context, ref, leaseID string, allowErofs bool) (*imagecache.Image, error) {
 	if s.provider == nil || !preview.IsEnabled(preview.GateImageProviderPlugin) {
 		return s.cache.EnsureImage(ctx, ref)
 	}
@@ -85,7 +97,7 @@ func (s imageSource) ensure(ctx context.Context, ref, leaseID string) (*imagecac
 		return img, err
 	}
 	start := time.Now()
-	img, err := s.prepare(ctx, ref, leaseID)
+	img, err := s.prepare(ctx, ref, leaseID, allowErofs)
 	if err == nil {
 		s.instruments.recordImageProvider(ctx, s.provider.Name(), ateattr.ImageProviderOutcomeSuccess, time.Since(start))
 		return img, nil
@@ -103,14 +115,46 @@ func (s imageSource) ensure(ctx context.Context, ref, leaseID string) (*imagecac
 	return img, err
 }
 
-// prepare has the provider prepare ref's layers under the lease leaseID. It
-// returns an error wrapping errProviderDeclined if the provider does not
-// serve ref.
-func (s imageSource) prepare(ctx context.Context, ref, leaseID string) (*imagecache.Image, error) {
+// prepare has the provider prepare ref's layers under leaseID. When allowErofs
+// is true, it tries LAYER_FORM_EROFS first and falls back to LAYER_FORM_DIRS
+// if the plugin declines EROFS for ref. It returns an error wrapping
+// errProviderDeclined if the provider does not serve ref in any allowed form.
+func (s imageSource) prepare(ctx context.Context, ref, leaseID string, allowErofs bool) (*imagecache.Image, error) {
 	if s.keychain != nil {
 		ctx = providerclient.WithKeychainContext(ctx, s.keychain)
 	}
-	req := &providerclient.PrepareRequest{ImageRef: ref, LeaseID: leaseID}
+	if allowErofs {
+		erofsReq := &providerclient.PrepareRequest{
+			ImageRef: ref,
+			LeaseID:  leaseID,
+			Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+		}
+		ok, err := s.provider.CanProvide(ctx, erofsReq)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			res, err := s.provider.PrepareImage(ctx, erofsReq)
+			if err == nil {
+				img, convErr := streamedImage(res, leaseID)
+				if convErr != nil {
+					s.release(ctx, leaseID, res.ImageDigest, imageprovider.LayerForm_LAYER_FORM_EROFS)
+					return nil, convErr
+				}
+				s.authModes.set(leaseID, res.AuthRefresh)
+				return img, nil
+			}
+			s.release(ctx, leaseID, "", imageprovider.LayerForm_LAYER_FORM_EROFS)
+			if !errors.Is(err, providerclient.ErrNotSupported) {
+				return nil, err
+			}
+		}
+	}
+	req := &providerclient.PrepareRequest{
+		ImageRef: ref,
+		LeaseID:  leaseID,
+		Form:     imageprovider.LayerForm_LAYER_FORM_DIRS,
+	}
 	ok, err := s.provider.CanProvide(ctx, req)
 	if err != nil {
 		return nil, err
@@ -122,7 +166,7 @@ func (s imageSource) prepare(ctx context.Context, ref, leaseID string) (*imageca
 	if err != nil {
 		// The plugin may have taken the lease before the call failed, for
 		// example on a timeout. A release without a digest matches it.
-		s.release(ctx, leaseID, "")
+		s.release(ctx, leaseID, "", imageprovider.LayerForm_LAYER_FORM_DIRS)
 	}
 	if errors.Is(err, providerclient.ErrNotSupported) {
 		return nil, fmt.Errorf("%w: %w", errProviderDeclined, err)
@@ -132,7 +176,7 @@ func (s imageSource) prepare(ctx context.Context, ref, leaseID string) (*imageca
 	}
 	img, err := streamedImage(res, leaseID)
 	if err != nil {
-		s.release(ctx, leaseID, res.ImageDigest)
+		s.release(ctx, leaseID, res.ImageDigest, imageprovider.LayerForm_LAYER_FORM_DIRS)
 		return nil, err
 	}
 	s.authModes.set(leaseID, res.AuthRefresh)
@@ -142,9 +186,6 @@ func (s imageSource) prepare(ctx context.Context, ref, leaseID string) (*imageca
 // streamedImage converts the provider's result for one image, held under the
 // lease leaseID.
 func streamedImage(res *providerclient.PrepareResult, leaseID string) (*imagecache.Image, error) {
-	if len(res.LayerDirs) == 0 {
-		return nil, errors.New("the image provider plugin returned no layer directories")
-	}
 	if res.Config == nil {
 		return nil, errors.New("the image provider plugin returned no image config")
 	}
@@ -152,16 +193,48 @@ func streamedImage(res *providerclient.PrepareResult, leaseID string) (*imagecac
 	if err != nil {
 		return nil, fmt.Errorf("the image provider plugin returned image digest %q: %w", res.ImageDigest, err)
 	}
+	if res.Form == imageprovider.LayerForm_LAYER_FORM_EROFS || len(res.ErofsLayers) > 0 {
+		if len(res.ErofsLayers) == 0 {
+			return nil, errors.New("the image provider plugin returned no EROFS layers")
+		}
+		layers := make([]imagecache.ErofsLayer, 0, len(res.ErofsLayers))
+		for _, l := range res.ErofsLayers {
+			if l.Path == "" {
+				return nil, errors.New("the image provider plugin returned an EROFS layer with an empty path")
+			}
+			layers = append(layers, imagecache.ErofsLayer{Path: l.Path, Digest: l.Digest})
+		}
+		return &imagecache.Image{
+			Digest:      digest,
+			Config:      *res.Config,
+			ErofsLayers: layers,
+			LeaseID:     leaseID,
+		}, nil
+	}
+	if len(res.LayerDirs) == 0 {
+		return nil, errors.New("the image provider plugin returned no layer directories")
+	}
 	return &imagecache.Image{Digest: digest, Config: *res.Config, ProviderDirs: res.LayerDirs, LeaseID: leaseID}, nil
 }
 
-// release drops the provider lease leaseID on the image with digest. A failed
-// release is logged.
-func (s imageSource) release(ctx context.Context, leaseID, digest string) {
+func imageLayerForm(img *imagecache.Image) imageprovider.LayerForm {
+	if img != nil && len(img.ErofsLayers) > 0 {
+		return imageprovider.LayerForm_LAYER_FORM_EROFS
+	}
+	return imageprovider.LayerForm_LAYER_FORM_DIRS
+}
+
+// release drops the provider lease leaseID on the image with digest and layer
+// form. A failed release is logged.
+func (s imageSource) release(ctx context.Context, leaseID, digest string, form imageprovider.LayerForm) {
 	s.authModes.forget(leaseID)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerReleaseTimeout)
 	defer cancel()
-	if err := s.provider.ReleaseImage(ctx, &providerclient.ReleaseRequest{LeaseID: leaseID, ImageDigest: digest}); err != nil {
+	if err := s.provider.ReleaseImage(ctx, &providerclient.ReleaseRequest{
+		LeaseID:     leaseID,
+		ImageDigest: digest,
+		Form:        form,
+	}); err != nil {
 		slog.WarnContext(ctx, "Failed to release an image provider lease",
 			slog.String("lease", leaseID), slog.String("provider", s.provider.Name()), slog.Any("err", err))
 	}
@@ -257,11 +330,11 @@ func prepareOCIDirectory(ctx context.Context, images imageSource, actorUID, cont
 			return
 		}
 		if img != nil && img.LeaseID != "" {
-			images.release(ctx, img.LeaseID, img.Digest.String())
+			images.release(ctx, img.LeaseID, img.Digest.String(), imageLayerForm(img))
 		}
 		for _, v := range imageVolumes {
 			if v.LeaseID != "" {
-				images.release(ctx, v.LeaseID, v.ImageDigest)
+				images.release(ctx, v.LeaseID, v.ImageDigest, imageprovider.LayerForm_LAYER_FORM_DIRS)
 			}
 		}
 	}()
@@ -301,6 +374,7 @@ func prepareOCIDirectory(ctx context.Context, images imageSource, actorUID, cont
 		ImageRef:     ref,
 		LeaseID:      img.LeaseID,
 		LowerDirs:    img.LowerDirs(),
+		ErofsLayers:  img.ErofsLayers,
 		StoreLayers:  img.LayerDirs,
 		ExtraDirs:    extraDirs,
 		ImageVolumes: imageVolumes,
@@ -347,7 +421,7 @@ func resolveImageVolumes(ctx context.Context, images imageSource, actorUID, cont
 	for i, vol := range wanted {
 		g.Go(func() error {
 			volRef := vol.GetImage().GetReference()
-			img, err := images.ensure(gctx, volRef, providerLeaseID(actorUID, containerName, vol.GetName()))
+			img, err := images.ensureDirs(gctx, volRef, providerLeaseID(actorUID, containerName, vol.GetName()))
 			if err != nil {
 				return fmt.Errorf("while resolving image %q for volume %q: %w", volRef, vol.GetName(), err)
 			}
@@ -365,7 +439,7 @@ func resolveImageVolumes(ctx context.Context, images imageSource, actorUID, cont
 	if err := g.Wait(); err != nil {
 		for _, v := range out {
 			if v.LeaseID != "" {
-				images.release(ctx, v.LeaseID, v.ImageDigest)
+				images.release(ctx, v.LeaseID, v.ImageDigest, imageprovider.LayerForm_LAYER_FORM_DIRS)
 			}
 		}
 		return nil, err

@@ -22,6 +22,7 @@ import (
 	"slices"
 	"testing"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	providermock "github.com/ai-on-gke/image-provider-plugin/client/mock"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -334,5 +335,81 @@ func TestReleaseProviderLeases(t *testing.T) {
 	s.releaseProviderLeases(t.Context(), actorUID)
 	if got := len(provider.ReleaseCalls); got != 2 {
 		t.Errorf("ReleaseImage calls = %d after a second release, want 2", got)
+	}
+}
+
+func TestImageSourceEnsureErofsAndFallback(t *testing.T) {
+	preview.InitForTest(t, string(preview.GateImageProviderPlugin))
+	useTempNodeDirs(t)
+	const erofsDigest = "sha256:fed9206fcd769a5613ee68a86900666007280b8719ecc44bce3e48f785d7e5a6"
+	imgPath := filepath.Join(t.TempDir(), "container_image.img")
+	if err := os.WriteFile(imgPath, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	layerDir := streamedLayerDir(t)
+
+	provider := providermock.New("riptide")
+	provider.SupportedForms = []imageprovider.LayerForm{
+		imageprovider.LayerForm_LAYER_FORM_DIRS,
+		imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}
+	provider.PrepareImageFunc = func(_ context.Context, req *providerclient.PrepareRequest) (*providerclient.PrepareResult, error) {
+		if req.ImageRef == "example.com/cooked:erofs" && req.Form == imageprovider.LayerForm_LAYER_FORM_EROFS {
+			return &providerclient.PrepareResult{
+				ImageDigest:  testStreamedDigest,
+				Config:       &v1.Config{Entrypoint: []string{"/bin/cooked"}, WorkingDir: "/testbed"},
+				Form:         imageprovider.LayerForm_LAYER_FORM_EROFS,
+				ErofsLayers:  []providerclient.ErofsLayer{{Path: imgPath, Digest: erofsDigest}},
+				ProviderName: "riptide",
+			}, nil
+		}
+		if req.Form == imageprovider.LayerForm_LAYER_FORM_EROFS {
+			return nil, providerclient.ErrNotSupported
+		}
+		return streamedResult(layerDir), nil
+	}
+
+	images := imageSource{cache: newImageVolumeStore(t), provider: provider, authModes: &providerAuthModes{}}
+
+	// Cooked EROFS image is served directly via LAYER_FORM_EROFS.
+	img, cwd, err := prepareOCIDirectory(t.Context(), images, "actor-erofs", "app", "example.com/cooked:erofs", nil, nil)
+	if err != nil {
+		t.Fatalf("prepareOCIDirectory(erofs): %v", err)
+	}
+	if cwd != "/testbed" {
+		t.Errorf("cwd = %q, want /testbed", cwd)
+	}
+	if len(img.ErofsLayers) != 1 || img.ErofsLayers[0].Path != imgPath || img.ErofsLayers[0].Digest != erofsDigest {
+		t.Fatalf("img.ErofsLayers = %+v, want [%s %s]", img.ErofsLayers, imgPath, erofsDigest)
+	}
+	spec, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-erofs", "app"))
+	if err != nil {
+		t.Fatalf("ReadSpec: %v", err)
+	}
+	if spec.Version != 3 || len(spec.ErofsLayers) != 1 || spec.ErofsLayers[0].Path != imgPath || spec.ErofsLayers[0].Digest != erofsDigest {
+		t.Errorf("spec = %+v, want v3 with erofs layer", spec)
+	}
+
+	// releaseProviderLeases sends Form == LAYER_FORM_EROFS.
+	provider.ReleaseCalls = nil
+	s := &Atelet{imageProvider: provider}
+	s.releaseProviderLeases(t.Context(), "actor-erofs")
+	if len(provider.ReleaseCalls) != 1 || provider.ReleaseCalls[0].Form != imageprovider.LayerForm_LAYER_FORM_EROFS {
+		t.Errorf("ReleaseCalls = %+v, want single LAYER_FORM_EROFS release", provider.ReleaseCalls)
+	}
+
+	// Non-cooked image declines EROFS and transparently falls back to LAYER_FORM_DIRS.
+	provider.PrepareCalls = nil
+	normalImg, err := images.ensure(t.Context(), "example.com/normal:v1", "actor-norm/app")
+	if err != nil {
+		t.Fatalf("ensure(normal): %v", err)
+	}
+	if len(normalImg.ProviderDirs) != 1 || normalImg.ProviderDirs[0] != layerDir || len(normalImg.ErofsLayers) != 0 {
+		t.Errorf("normalImg = %+v, want LAYER_FORM_DIRS fallback", normalImg)
+	}
+	if len(provider.PrepareCalls) != 2 ||
+		provider.PrepareCalls[0].Form != imageprovider.LayerForm_LAYER_FORM_EROFS ||
+		provider.PrepareCalls[1].Form != imageprovider.LayerForm_LAYER_FORM_DIRS {
+		t.Errorf("PrepareCalls = %+v, want [EROFS, DIRS]", provider.PrepareCalls)
 	}
 }

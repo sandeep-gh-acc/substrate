@@ -51,6 +51,21 @@ func TestOverlaySpecRoundTrip(t *testing.T) {
 				StoreLayers: []string{"/cache/layers/sha256/ccc"},
 			}},
 		},
+		"provider erofs image, version 3": {
+			ImageRef: "registry.example/cooked:erofs",
+			LeaseID:  "actor-1/app",
+			ErofsLayers: []ErofsLayer{{
+				Path:   "/var/lib/ate/image-plugin-cache/riptide/container_image.img",
+				Digest: "sha256:fed9206fcd769a5613ee68a86900666007280b8719ecc44bce3e48f785d7e5a6",
+			}},
+			ExtraDirs: []string{"/run/ate"},
+			ImageVolumes: []ImageVolumeOverlay{{
+				Name:        "models",
+				ImageRef:    "registry.example/models:1",
+				LowerDirs:   []string{"/cache/layers/sha256/ccc/fs"},
+				StoreLayers: []string{"/cache/layers/sha256/ccc"},
+			}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bundle := t.TempDir()
@@ -89,6 +104,11 @@ func TestReadSpec_Version(t *testing.T) {
 		{name: "v1 derives lowerdirs", spec: `{"version":1,"layers":["/l"]}`, wantLowerDirs: []string{"/l/fs"}},
 		{name: "v2 lowerdirs as they are", spec: `{"version":2,"lowerDirs":["/p"]}`, wantLowerDirs: []string{"/p"}},
 		{name: "v2 derives Store lowerdirs", spec: `{"version":2,"layers":["/l"],"imageVolumes":[{"name":"v","lowerDirs":["/p"]}]}`, wantLowerDirs: []string{"/l/fs"}},
+		{name: "v3 erofsLayers valid", spec: `{"version":3,"erofsLayers":[{"path":"/p/container_image.img","digest":"sha256:aaa"}]}`},
+		{name: "v2 with erofsLayers rejected", spec: `{"version":2,"erofsLayers":[{"path":"/p/container_image.img"}]}`, wantErr: true},
+		{name: "v3 combines erofsLayers and lowerDirs", spec: `{"version":3,"lowerDirs":["/p"],"erofsLayers":[{"path":"/p/container_image.img"}]}`, wantErr: true},
+		{name: "v3 combines erofsLayers and Store layers", spec: `{"version":3,"layers":["/l"],"erofsLayers":[{"path":"/p/container_image.img"}]}`, wantErr: true},
+		{name: "v3 empty erofs layer path", spec: `{"version":3,"erofsLayers":[{"digest":"sha256:aaa"}]}`, wantErr: true},
 		{name: "both Store layers and lowerdirs", spec: `{"version":2,"lowerDirs":["/l/fs"],"layers":["/l"]}`, wantErr: true},
 		{name: "v1 with lowerdirs", spec: `{"version":1,"lowerDirs":["/p"]}`, wantErr: true},
 		{name: "unknown version", spec: `{"version":99}`, wantErr: true},
@@ -123,6 +143,7 @@ func TestWriteSpec_Version(t *testing.T) {
 		{name: "zero-layer image", spec: OverlaySpec{}, want: 1},
 		{name: "provider rootfs", spec: OverlaySpec{LowerDirs: []string{"/p"}}, want: 2},
 		{name: "provider volume", spec: OverlaySpec{LowerDirs: storeLowers, StoreLayers: store, ImageVolumes: []ImageVolumeOverlay{{Name: "v", LowerDirs: []string{"/p"}}}}, want: 2},
+		{name: "provider erofs rootfs", spec: OverlaySpec{ErofsLayers: []ErofsLayer{{Path: "/p/container_image.img", Digest: "sha256:aaa"}}}, want: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bundle := t.TempDir()

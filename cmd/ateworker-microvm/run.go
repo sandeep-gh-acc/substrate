@@ -663,6 +663,13 @@ func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *atew
 		// the bind into virtiofsd's shared dir, the read-only remount — then
 		// sees the composed tree, with host-side writes landing in the bundle's
 		// private upper. The guest still builds its own writable upper on top.
+		overlaySpec, err := imagecache.ReadSpec(bundle)
+		if err != nil {
+			return nil, fmt.Errorf("while reading overlay spec for %q: %w", cn, err)
+		}
+		if overlaySpec != nil && len(overlaySpec.ErofsLayers) > 0 {
+			return nil, fmt.Errorf("container %q uses LAYER_FORM_EROFS rootfs, which is not yet supported by ateworker-microvm", cn)
+		}
 		if err := imagecache.SetupBundleRootfs(bundle); err != nil {
 			return nil, fmt.Errorf("while composing rootfs for %q: %w", cn, err)
 		}

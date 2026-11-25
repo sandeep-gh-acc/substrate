@@ -127,3 +127,63 @@ func TestShapeGVisor_SystemMounts(t *testing.T) {
 		})
 	}
 }
+
+func TestShapeGVisor_ErofsRootfs(t *testing.T) {
+	spec := Build(Options{
+		ActorUID: "uid-a",
+		Container: &ateworkerpb.Container{
+			ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/bin/sh"}},
+		},
+	})
+	opts := GVisorOptions{
+		ActorUID:       "uid-a",
+		ContainerName:  "app",
+		ErofsImagePath: "/var/lib/ate/image-plugin-cache/riptide/container_image.img",
+		EtcFilesDir:    "/var/lib/ate/actors/uid-a/bundles/app/etc-bind/etc",
+	}
+	ShapeGVisor(spec, opts)
+	// Shaping again must remain idempotent without duplicating /etc bind mounts.
+	ShapeGVisor(spec, opts)
+
+	wantAnn := map[string]string{
+		"dev.gvisor.spec.rootfs.type":    "erofs",
+		"dev.gvisor.spec.rootfs.source":  opts.ErofsImagePath,
+		"dev.gvisor.spec.rootfs.overlay": "self",
+	}
+	for k, want := range wantAnn {
+		if got := spec.Annotations[k]; got != want {
+			t.Errorf("annotation[%q] = %q, want %q", k, got, want)
+		}
+	}
+
+	var resolvCount, hostsCount int
+	for _, m := range spec.Mounts {
+		switch m.Destination {
+		case "/etc/resolv.conf":
+			resolvCount++
+			want := specs.Mount{
+				Destination: "/etc/resolv.conf",
+				Type:        "bind",
+				Source:      opts.EtcFilesDir + "/resolv.conf",
+				Options:     []string{"bind", "ro", "nodev"},
+			}
+			if !reflect.DeepEqual(m, want) {
+				t.Errorf("/etc/resolv.conf mount = %+v, want %+v", m, want)
+			}
+		case "/etc/hosts":
+			hostsCount++
+			want := specs.Mount{
+				Destination: "/etc/hosts",
+				Type:        "bind",
+				Source:      opts.EtcFilesDir + "/hosts",
+				Options:     []string{"bind", "ro", "nodev"},
+			}
+			if !reflect.DeepEqual(m, want) {
+				t.Errorf("/etc/hosts mount = %+v, want %+v", m, want)
+			}
+		}
+	}
+	if resolvCount != 1 || hostsCount != 1 {
+		t.Errorf("got resolvCount=%d hostsCount=%d, want 1 each", resolvCount, hostsCount)
+	}
+}

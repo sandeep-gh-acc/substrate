@@ -306,7 +306,11 @@ type Image struct {
 	// ProviderDirs are the overlayfs lowerdirs the image provider plugin
 	// returned, bottom-most first. Empty for a Store image.
 	ProviderDirs []string
-	// LeaseID is the image provider plugin's lease on ProviderDirs.
+	// ErofsLayers are the read-only host EROFS image files the image provider
+	// plugin returned in LAYER_FORM_EROFS, bottom-most first.
+	ErofsLayers []ErofsLayer
+	// LeaseID is the image provider plugin's lease on ProviderDirs or
+	// ErofsLayers.
 	LeaseID string
 }
 
@@ -634,6 +638,9 @@ func (s *Store) pullWith(ctx context.Context, parsedRef name.Reference, digest v
 	cfgFile, err := img.ConfigFile()
 	if err != nil {
 		return nil, fmt.Errorf("while reading image config: %w", err)
+	}
+	if cfgFile.Config.Labels["com.google.ace.cooked"] == "true" && cfgFile.Config.Labels["com.google.ace.image.fstype"] == "erofs" {
+		return nil, fmt.Errorf("image %s is a cooked EROFS image and requires an image provider plugin serving LAYER_FORM_EROFS", parsedRef)
 	}
 
 	layers, err := img.Layers()

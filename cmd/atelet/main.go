@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/spf13/pflag"
@@ -2399,11 +2400,15 @@ func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string) {
 			continue
 		}
 		if spec.LeaseID != "" {
-			images.release(ctx, spec.LeaseID, spec.ImageDigest)
+			form := imageprovider.LayerForm_LAYER_FORM_DIRS
+			if len(spec.ErofsLayers) > 0 {
+				form = imageprovider.LayerForm_LAYER_FORM_EROFS
+			}
+			images.release(ctx, spec.LeaseID, spec.ImageDigest, form)
 		}
 		for _, v := range spec.ImageVolumes {
 			if v.LeaseID != "" {
-				images.release(ctx, v.LeaseID, v.ImageDigest)
+				images.release(ctx, v.LeaseID, v.ImageDigest, imageprovider.LayerForm_LAYER_FORM_DIRS)
 			}
 		}
 		if err := os.Remove(filepath.Join(bundle, imagecache.OverlaySpecFileName)); err != nil {

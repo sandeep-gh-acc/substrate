@@ -42,6 +42,16 @@ type GVisorOptions struct {
 	// applies it; a microVM container's limits come from its own declared
 	// resources (see sizing).
 	Size sizing.SandboxSize
+	// ErofsImagePath, when non-empty for a workload container, configures
+	// gVisor's native EROFS rootfs (fsimpl/erofs with a writable self overlay
+	// compatible with split runsc fscheckpoint/checkpoint/restore) backed by
+	// the read-only host EROFS image file at that path instead of a gofer-served
+	// rootfs directory.
+	ErofsImagePath string
+	// EtcFilesDir, when set alongside ErofsImagePath, points to a directory
+	// containing generated resolv.conf and hosts files to bind-mount into
+	// /etc/resolv.conf and /etc/hosts inside the immutable EROFS rootfs.
+	EtcFilesDir string
 }
 
 // GVisorCgroupLeaf names an actor container's cgroup relative to the pod scope.
@@ -70,6 +80,26 @@ func ShapeGVisor(spec *specs.Spec, o GVisorOptions) {
 	} else {
 		spec.Annotations["io.kubernetes.cri.container-type"] = "container"
 		spec.Annotations["io.kubernetes.cri.sandbox-id"] = SandboxID
+		if o.ErofsImagePath != "" {
+			spec.Annotations["dev.gvisor.spec.rootfs.type"] = "erofs"
+			spec.Annotations["dev.gvisor.spec.rootfs.source"] = o.ErofsImagePath
+			spec.Annotations["dev.gvisor.spec.rootfs.overlay"] = "self"
+			if o.EtcFilesDir != "" {
+				bindEtcFile := func(name, dest string) {
+					spec.Mounts = slices.DeleteFunc(spec.Mounts, func(m specs.Mount) bool {
+						return m.Destination == dest
+					})
+					spec.Mounts = append(spec.Mounts, specs.Mount{
+						Destination: dest,
+						Type:        "bind",
+						Source:      filepath.Join(o.EtcFilesDir, name),
+						Options:     []string{"bind", "ro", "nodev"},
+					})
+				}
+				bindEtcFile("resolv.conf", "/etc/resolv.conf")
+				bindEtcFile("hosts", "/etc/hosts")
+			}
+		}
 	}
 
 	// runsc replaces /dev and /dev/pts with its own mounts and ignores mqueue
