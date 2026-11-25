@@ -65,7 +65,7 @@ func TestDriverReconcileAfterRestart(t *testing.T) {
 	if got := leaseCount(nd, never); got != 0 {
 		t.Errorf("leases on an image without a work dir = %d, want 0", got)
 	}
-	if exists(nd.imageWorkDir(unused)) {
+	if exists(nd.imageWorkDir(unused, imageprovider.LayerForm_LAYER_FORM_DIRS)) {
 		t.Error("work dir of an image no workload uses still exists")
 	}
 	if got := len(snap.removed()); got != 2 {
@@ -90,7 +90,7 @@ func TestDriverReconcileAfterRestart(t *testing.T) {
 	for _, id := range []string{"u1", "u2", "u3"} {
 		release(t, nd, id)
 	}
-	if exists(nd.imageWorkDir(used)) {
+	if exists(nd.imageWorkDir(used, imageprovider.LayerForm_LAYER_FORM_DIRS)) {
 		t.Error("work dir still exists after the last lease was released")
 	}
 }
@@ -189,7 +189,7 @@ func TestDriverPrepareDuringOrphanSweep(t *testing.T) {
 			})
 		}))
 		// A dir an earlier plugin left for ref, with no lease.json.
-		if err := os.MkdirAll(d.imageWorkDir(ref), 0o755); err != nil {
+		if err := os.MkdirAll(d.imageWorkDir(ref, imageprovider.LayerForm_LAYER_FORM_DIRS), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		reconciled := make(chan struct{})
@@ -215,7 +215,7 @@ func TestDriverPrepareDuringOrphanSweep(t *testing.T) {
 		close(block)
 		<-reconciled
 		<-prepared
-		if !exists(filepath.Join(d.imageWorkDir(ref), leaseMetadataFile)) {
+		if !exists(filepath.Join(d.imageWorkDir(ref, imageprovider.LayerForm_LAYER_FORM_DIRS), leaseMetadataFile)) {
 			t.Error("lease.json is gone after the sweep")
 		}
 		release(t, d, "a")

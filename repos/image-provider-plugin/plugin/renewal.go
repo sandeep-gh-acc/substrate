@@ -84,13 +84,13 @@ func (d *Driver) renewCredentials(ctx context.Context) {
 	var images []image
 	seen := make(map[string]bool)
 	d.mu.Lock()
-	for _, ref := range d.leaseRefs {
-		lease := d.leases[ref]
-		if seen[ref] || lease == nil {
+	for _, key := range d.leaseRefs {
+		lease := d.leases[key]
+		if seen[key.ref] || lease == nil {
 			continue
 		}
-		seen[ref] = true
-		images = append(images, image{ref: ref, canonicalRef: CanonicalImageRef(ref, lease.digest)})
+		seen[key.ref] = true
+		images = append(images, image{ref: key.ref, canonicalRef: CanonicalImageRef(key.ref, lease.digest)})
 	}
 	d.mu.Unlock()
 

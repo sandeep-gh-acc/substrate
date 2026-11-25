@@ -22,6 +22,7 @@ import (
 	"slices"
 	"time"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	"github.com/ai-on-gke/image-provider-plugin/client"
 	snapshotsapi "github.com/containerd/containerd/api/services/snapshots/v1"
 	"google.golang.org/grpc/codes"
@@ -37,22 +38,34 @@ const probeKey = "ate-image-provider-probe"
 // returns false while the driver is shutting down.
 func (d *Driver) CanProvide(ctx context.Context, req *client.PrepareRequest) (bool, error) {
 	ref := ""
+	form := imageprovider.LayerForm_LAYER_FORM_DIRS
 	if req != nil {
 		ref = req.ImageRef
+		form = normalizeForm(req.Form)
 	}
+	if !d.SupportsForm(form) {
+		return false, nil
+	}
+	key := leaseKey{ref: ref, form: form}
 	d.mu.Lock()
 	if d.stoppingLocked() {
 		d.mu.Unlock()
 		return false, nil
 	}
 	var layers []string
-	if lease, ok := d.leases[ref]; ok && !lease.evicted {
+	var erofs []client.ErofsLayer
+	if lease, ok := d.leases[key]; ok && !lease.evicted {
 		layers = slices.Clone(lease.layers)
+		erofs = slices.Clone(lease.erofsLayers)
 	}
-	declined := d.isDeclinedLocked(ref, time.Now())
+	declined := d.isDeclinedLocked(key, time.Now())
 	d.mu.Unlock()
 
-	if layersExist(layers) {
+	if form == imageprovider.LayerForm_LAYER_FORM_EROFS {
+		if erofsLayersExist(erofs) {
+			return true, nil
+		}
+	} else if layersExist(layers) {
 		return true, nil
 	}
 	if declined {
@@ -69,15 +82,15 @@ func (d *Driver) CanProvide(ctx context.Context, req *client.PrepareRequest) (bo
 	return true, nil
 }
 
-// isDeclinedLocked reports whether the snapshotter declined ref within the
+// isDeclinedLocked reports whether the snapshotter declined key within the
 // decline TTL, and forgets expired declines.
-func (d *Driver) isDeclinedLocked(ref string, now time.Time) bool {
-	exp, ok := d.declined[ref]
+func (d *Driver) isDeclinedLocked(key leaseKey, now time.Time) bool {
+	exp, ok := d.declined[key]
 	if !ok {
 		return false
 	}
 	if !now.Before(exp) {
-		delete(d.declined, ref)
+		delete(d.declined, key)
 		return false
 	}
 	return true

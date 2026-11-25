@@ -38,6 +38,10 @@ type Client struct {
 	ReconcileFunc    func(ctx context.Context, active []*client.ActiveLease) error
 	RefreshAuthFunc  func(ctx context.Context, req *client.RefreshRequest) (imageprovider.AuthRefresh, error)
 
+	// SupportedForms configures which LayerForms CanProvide accepts when
+	// CanProvideFunc is nil. Empty defaults to LAYER_FORM_DIRS only.
+	SupportedForms []imageprovider.LayerForm
+
 	PrepareCalls   []*client.PrepareRequest
 	ReleaseCalls   []*client.ReleaseRequest
 	ReconcileCalls [][]*client.ActiveLease
@@ -61,15 +65,29 @@ func (m *Client) Name() string {
 	return m.ProviderName
 }
 
-// CanProvide calls CanProvideFunc if set, and returns true otherwise.
+// CanProvide calls CanProvideFunc if set. Otherwise it returns true for forms
+// listed in SupportedForms, defaulting to LAYER_FORM_DIRS only when empty.
 func (m *Client) CanProvide(ctx context.Context, req *client.PrepareRequest) (bool, error) {
 	m.mu.Lock()
 	fn := m.CanProvideFunc
+	forms := m.SupportedForms
 	m.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, req)
 	}
-	return true, nil
+	form := imageprovider.LayerForm_LAYER_FORM_DIRS
+	if req != nil && req.Form != imageprovider.LayerForm_LAYER_FORM_UNSPECIFIED {
+		form = req.Form
+	}
+	if len(forms) == 0 {
+		return form == imageprovider.LayerForm_LAYER_FORM_DIRS, nil
+	}
+	for _, f := range forms {
+		if f == form {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // State calls StateFunc if set, and returns PluginState otherwise, with

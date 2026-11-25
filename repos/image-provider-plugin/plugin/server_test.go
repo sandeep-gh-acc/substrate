@@ -28,6 +28,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func holdsLease(d *Driver, leaseID string) bool {
+	_, ok := d.leaseForm(leaseID)
+	return ok
+}
+
 // socketDir returns a directory short enough for Unix socket paths.
 func socketDir(t *testing.T) string {
 	t.Helper()
@@ -126,7 +131,7 @@ func TestServerLeaseLifecycle(t *testing.T) {
 	if err := c.ReleaseImage(ctx, &client.ReleaseRequest{LeaseID: "a", ImageDigest: res.ImageDigest}); err != nil {
 		t.Fatalf("ReleaseImage: %v", err)
 	}
-	if exists(d.imageWorkDir(ref)) {
+	if exists(d.imageWorkDir(ref, imageprovider.LayerForm_LAYER_FORM_DIRS)) {
 		t.Error("image still mounted after its last lease was released")
 	}
 	if _, err := c.RefreshAuth(ctx, refresh); !errors.Is(err, client.ErrLeaseNotHeld) {
@@ -144,10 +149,10 @@ func TestServerReconcileImages(t *testing.T) {
 	if err := c.ReconcileImages(t.Context(), []*client.ActiveLease{{LeaseID: "u", ImageRef: used, ImageDigest: testDigest}}); err != nil {
 		t.Fatalf("ReconcileImages: %v", err)
 	}
-	if exists(d.imageWorkDir(unused)) {
+	if exists(d.imageWorkDir(unused, imageprovider.LayerForm_LAYER_FORM_DIRS)) {
 		t.Error("an image no workload uses is still mounted after ReconcileImages")
 	}
-	if !exists(usedRes.LayerDirs[0]) || !d.holdsLease("u") {
+	if !exists(usedRes.LayerDirs[0]) || !holdsLease(d, "u") {
 		t.Error("the image a workload uses lost its layers or lease after ReconcileImages")
 	}
 }
@@ -266,7 +271,7 @@ func TestServerLeaseErrors(t *testing.T) {
 			}
 		})
 	}
-	if !d.holdsLease("a") {
+	if !holdsLease(d, "a") {
 		t.Error("lease released by a failed call")
 	}
 }

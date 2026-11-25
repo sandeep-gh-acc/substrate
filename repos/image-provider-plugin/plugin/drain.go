@@ -32,13 +32,13 @@ func (d *Driver) Draining() bool {
 // activeLeasesLocked returns the images with leases in use, each with its
 // lease count.
 func (d *Driver) activeLeasesLocked() []string {
-	counts := make(map[string]int)
-	for _, ref := range d.leaseRefs {
-		counts[ref]++
+	counts := make(map[leaseKey]int)
+	for _, key := range d.leaseRefs {
+		counts[key]++
 	}
 	var refs []string
-	for ref, n := range counts {
-		refs = append(refs, fmt.Sprintf("%s (%d)", ref, n))
+	for key, n := range counts {
+		refs = append(refs, fmt.Sprintf("%s (%d)", key, n))
 	}
 	slices.Sort(refs)
 	return refs
@@ -65,8 +65,8 @@ func (d *Driver) StartDrain(ctx context.Context) {
 	var idle []teardown
 	d.mu.Lock()
 	d.draining = true
-	for ref, l := range d.leases {
-		if _, busy := d.inflight[ref]; busy || l.evicted || d.leaseCountLocked(ref) > 0 {
+	for key, l := range d.leases {
+		if _, busy := d.inflight[key]; busy || l.evicted || d.leaseCountLocked(key) > 0 {
 			continue
 		}
 		idle = append(idle, teardown{lease: l, flight: d.beginLeaseTeardownLocked(l)})

@@ -42,13 +42,14 @@ type fakeServer struct {
 	refreshResp    *imageprovider.RefreshAuthResponse
 	refreshErr     error
 
-	mu            sync.Mutex
-	lastAuth      *imageprovider.RegistryAuth
-	lastForm      imageprovider.LayerForm
-	lastLeaseID   string
-	lastRelease   *imageprovider.ReleaseImageRequest
-	lastReconcile *imageprovider.ReconcileImagesRequest
-	lastRefresh   *imageprovider.RefreshAuthRequest
+	mu             sync.Mutex
+	lastAuth       *imageprovider.RegistryAuth
+	lastForm       imageprovider.LayerForm
+	lastLeaseID    string
+	lastReqDigests []string
+	lastRelease    *imageprovider.ReleaseImageRequest
+	lastReconcile  *imageprovider.ReconcileImagesRequest
+	lastRefresh    *imageprovider.RefreshAuthRequest
 }
 
 func (s *fakeServer) CanProvide(_ context.Context, req *imageprovider.CanProvideRequest) (*imageprovider.CanProvideResponse, error) {
@@ -65,6 +66,7 @@ func (s *fakeServer) PrepareImage(_ context.Context, req *imageprovider.PrepareI
 	s.lastAuth = req.GetAuth()
 	s.lastForm = req.GetForm()
 	s.lastLeaseID = req.GetLeaseId()
+	s.lastReqDigests = req.GetRequiredErofsDigests()
 	if s.prepareErr != nil {
 		return nil, s.prepareErr
 	}
@@ -383,5 +385,91 @@ func TestGRPCClientRefreshAuth(t *testing.T) {
 				t.Errorf("RefreshAuth sent %v, want %v", fake.lastRefresh, tc.wantSent)
 			}
 		})
+	}
+}
+
+func TestGRPCClientErofsRoundTrip(t *testing.T) {
+	cfgJSON, err := json.Marshal(v1.Config{Entrypoint: []string{"/bin/agent"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const erofsDigest = "sha256:fed9206fcd769a5613ee68a86900666007280b8719ecc44bce3e48f785d7e5a6"
+	fake := &fakeServer{
+		canProvideResp: &imageprovider.CanProvideResponse{
+			CanProvide:   true,
+			ProviderName: "riptide",
+			State:        imageprovider.PluginState_PLUGIN_STATE_SERVING,
+		},
+		prepareResp: &imageprovider.PrepareImageResponse{
+			ImageDigest:  "sha256:abc123",
+			ConfigJson:   cfgJSON,
+			ProviderName: "riptide",
+			Layers: &imageprovider.PrepareImageResponse_ErofsLayers{
+				ErofsLayers: &imageprovider.ErofsLayers{
+					Layers: []*imageprovider.ErofsLayer{
+						{Path: "/var/lib/ate/riptide/container_image.img", Digest: erofsDigest},
+					},
+				},
+			},
+		},
+	}
+	c := startFakeServer(t, fake)
+
+	ok, err := c.CanProvide(t.Context(), &client.PrepareRequest{
+		ImageRef: "example.com/app:erofs",
+		Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+	})
+	if err != nil || !ok {
+		t.Fatalf("CanProvide(EROFS) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if fake.lastForm != imageprovider.LayerForm_LAYER_FORM_EROFS {
+		t.Errorf("CanProvide sent form %v, want LAYER_FORM_EROFS", fake.lastForm)
+	}
+
+	res, err := c.PrepareImage(t.Context(), &client.PrepareRequest{
+		ImageRef:             "example.com/app:erofs",
+		LeaseID:              "actor-1/app",
+		Form:                 imageprovider.LayerForm_LAYER_FORM_EROFS,
+		RequiredErofsDigests: []string{erofsDigest},
+	})
+	if err != nil {
+		t.Fatalf("PrepareImage(EROFS): %v", err)
+	}
+	if fake.lastForm != imageprovider.LayerForm_LAYER_FORM_EROFS {
+		t.Errorf("PrepareImage sent form %v, want LAYER_FORM_EROFS", fake.lastForm)
+	}
+	if len(fake.lastReqDigests) != 1 || fake.lastReqDigests[0] != erofsDigest {
+		t.Errorf("RequiredErofsDigests sent = %v, want [%s]", fake.lastReqDigests, erofsDigest)
+	}
+	if res.Form != imageprovider.LayerForm_LAYER_FORM_EROFS {
+		t.Errorf("result Form = %v, want LAYER_FORM_EROFS", res.Form)
+	}
+	if len(res.ErofsLayers) != 1 || res.ErofsLayers[0].Path != "/var/lib/ate/riptide/container_image.img" || res.ErofsLayers[0].Digest != erofsDigest {
+		t.Errorf("ErofsLayers = %+v, want single layer with digest %s", res.ErofsLayers, erofsDigest)
+	}
+
+	if err := c.ReleaseImage(t.Context(), &client.ReleaseRequest{
+		LeaseID:     "actor-1/app",
+		ImageDigest: "sha256:abc123",
+		Form:        imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("ReleaseImage(EROFS): %v", err)
+	}
+	if fake.lastRelease.GetForm() != imageprovider.LayerForm_LAYER_FORM_EROFS {
+		t.Errorf("ReleaseImage sent form %v, want LAYER_FORM_EROFS", fake.lastRelease.GetForm())
+	}
+
+	if err := c.ReconcileImages(t.Context(), []*client.ActiveLease{{
+		LeaseID:      "actor-1/app",
+		ImageRef:     "example.com/app:erofs",
+		ImageDigest:  "sha256:abc123",
+		Form:         imageprovider.LayerForm_LAYER_FORM_EROFS,
+		ErofsDigests: []string{erofsDigest},
+	}}); err != nil {
+		t.Fatalf("ReconcileImages(EROFS): %v", err)
+	}
+	gotLease := fake.lastReconcile.GetActiveLeases()[0]
+	if gotLease.GetForm() != imageprovider.LayerForm_LAYER_FORM_EROFS || len(gotLease.GetErofsDigests()) != 1 || gotLease.GetErofsDigests()[0] != erofsDigest {
+		t.Errorf("ReconcileImages sent %v, want EROFS lease with digest %s", gotLease, erofsDigest)
 	}
 }

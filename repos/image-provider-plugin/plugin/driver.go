@@ -76,26 +76,59 @@ const containerdNamespaceHeader = "containerd-namespace"
 // startupPollInterval is the time between health checks at startup.
 const startupPollInterval = 200 * time.Millisecond
 
+// normalizeForm converts LAYER_FORM_UNSPECIFIED to LAYER_FORM_DIRS.
+func normalizeForm(form imageprovider.LayerForm) imageprovider.LayerForm {
+	if form == imageprovider.LayerForm_LAYER_FORM_UNSPECIFIED {
+		return imageprovider.LayerForm_LAYER_FORM_DIRS
+	}
+	return form
+}
+
+// leaseKey uniquely identifies a mounted image and its requested LayerForm so
+// directory-form and EROFS-form leases and declines stay independent.
+type leaseKey struct {
+	ref  string
+	form imageprovider.LayerForm
+}
+
+func (k leaseKey) String() string {
+	if k.form == imageprovider.LayerForm_LAYER_FORM_DIRS {
+		return k.ref
+	}
+	return fmt.Sprintf("%s (%s)", k.ref, k.form)
+}
+
 // MountEnv is what a LayerMounterFunc gets to prepare an image.
 type MountEnv struct {
-	Driver       *Driver
-	Client       snapshotsapi.SnapshotsClient
-	Snapshotter  string
-	ImageRef     string
-	CanonicalRef string
-	ImageDigest  string
-	ImageWorkDir string
-	AuthConfig   *client.AuthConfig
-	ChainInfos   []ChainInfo
-	LayerDigests []string
+	Driver               *Driver
+	Client               snapshotsapi.SnapshotsClient
+	Snapshotter          string
+	ImageRef             string
+	CanonicalRef         string
+	ImageDigest          string
+	ImageWorkDir         string
+	Form                 imageprovider.LayerForm
+	Config               *v1.Config
+	AuthConfig           *client.AuthConfig
+	ChainInfos           []ChainInfo
+	LayerDigests         []string
+	RequiredErofsDigests []string
 }
 
 // MountedLayers is what a LayerMounterFunc returns.
 type MountedLayers struct {
 	// MountDirs are the read-only host directories of the layers, bottom
-	// first. Each must be an overlayfs lowerdir as it is: PrepareImage
-	// returns them unchanged.
+	// first. For LAYER_FORM_DIRS, each must be an overlayfs lowerdir as it is.
 	MountDirs []string
+
+	// ErofsLayers are the read-only EROFS image files exposed on the host for
+	// LAYER_FORM_EROFS, bottom first.
+	ErofsLayers []client.ErofsLayer
+
+	// ConfigOverride, when non-nil, replaces the outer OCI image's config in
+	// the PrepareImage result (e.g., for ACE-cooked images carrying their real
+	// container config inside container_config.json).
+	ConfigOverride *v1.Config
 
 	// SnapshotKeys are the snapshotter views to remove when the lease ends
 	// or preparation fails.
@@ -250,15 +283,33 @@ func WithDrainTimeout(timeout time.Duration) Option {
 	return func(d *Driver) { d.drainTimeout = timeout }
 }
 
+// WithSupportedForms sets the LayerForms accepted by this driver. When unset,
+// the driver serves only LAYER_FORM_DIRS.
+func WithSupportedForms(forms ...imageprovider.LayerForm) Option {
+	return func(d *Driver) {
+		m := make(map[imageprovider.LayerForm]bool, len(forms))
+		for _, f := range forms {
+			m[normalizeForm(f)] = true
+		}
+		d.supportedForms = m
+	}
+}
+
 type imageLease struct {
 	imageRef     string
+	form         imageprovider.LayerForm
 	digest       string
 	config       *v1.Config
 	snapshotKeys []string
 	layers       []string
+	erofsLayers  []client.ErofsLayer
 	workDir      string
 	idleTimer    *time.Timer
 	evicted      bool
+}
+
+func (l *imageLease) key() leaseKey {
+	return leaseKey{ref: l.imageRef, form: normalizeForm(l.form)}
 }
 
 type resolvedImageMeta struct {
@@ -300,6 +351,7 @@ type Driver struct {
 	declineTTL          time.Duration
 	startupTimeout      time.Duration
 	drainTimeout        time.Duration
+	supportedForms      map[imageprovider.LayerForm]bool
 	clientInjected      bool
 
 	mu       sync.Mutex
@@ -310,17 +362,17 @@ type Driver struct {
 	drainedClosed   bool
 	conn            *grpc.ClientConn
 	snapshotsClient snapshotsapi.SnapshotsClient
-	leases          map[string]*imageLease
-	// leaseRefs maps each held lease ID to the ref of its image in leases.
-	leaseRefs map[string]string
+	leases          map[leaseKey]*imageLease
+	// leaseRefs maps each held lease ID to the image and form key in leases.
+	leaseRefs map[string]leaseKey
 	// resolvedMeta caches image resolution by ref, so preparing an image
 	// again after its lease ended skips the registry. A tag resolves once
 	// per driver.
 	resolvedMeta map[string]*resolvedImageMeta
-	// declined maps images the snapshotter declined to when the driver
-	// tries them again.
-	declined map[string]time.Time
-	inflight map[string]*inflightPrep
+	// declined maps (image, form) pairs the snapshotter declined to when the
+	// driver tries them again.
+	declined map[leaseKey]time.Time
+	inflight map[leaseKey]*inflightPrep
 	// sweeping maps the work dirs ReconcileImages is removing to a channel
 	// closed when the removal ends.
 	sweeping   map[string]chan struct{}
@@ -348,11 +400,12 @@ func NewDriver(name, defaultSocket, snapshotterName string, opts ...Option) (*Dr
 		startupTimeout:  DefaultStartupTimeout,
 		drainTimeout:    DefaultDrainTimeout,
 		drained:         make(chan struct{}),
-		leases:          make(map[string]*imageLease),
-		leaseRefs:       make(map[string]string),
+		supportedForms:  map[imageprovider.LayerForm]bool{imageprovider.LayerForm_LAYER_FORM_DIRS: true},
+		leases:          make(map[leaseKey]*imageLease),
+		leaseRefs:       make(map[string]leaseKey),
 		resolvedMeta:    make(map[string]*resolvedImageMeta),
-		declined:        make(map[string]time.Time),
-		inflight:        make(map[string]*inflightPrep),
+		declined:        make(map[leaseKey]time.Time),
+		inflight:        make(map[leaseKey]*inflightPrep),
 		sweeping:        make(map[string]chan struct{}),
 		chainLocks:      make(map[string]*sync.Mutex),
 	}
@@ -409,6 +462,11 @@ func NewDriver(name, defaultSocket, snapshotterName string, opts ...Option) (*Dr
 // Name returns the provider name.
 func (d *Driver) Name() string {
 	return d.name
+}
+
+// SupportsForm reports whether the driver is configured to serve form.
+func (d *Driver) SupportsForm(form imageprovider.LayerForm) bool {
+	return d.supportedForms[normalizeForm(form)]
 }
 
 // Keychain returns the keychain set with WithKeychain, or the Google and

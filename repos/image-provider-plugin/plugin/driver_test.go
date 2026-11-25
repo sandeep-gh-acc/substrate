@@ -81,9 +81,13 @@ func release(t *testing.T, d *Driver, leaseID string) {
 }
 
 func leaseCount(d *Driver, ref string) int {
+	return leaseCountForm(d, ref, imageprovider.LayerForm_LAYER_FORM_DIRS)
+}
+
+func leaseCountForm(d *Driver, ref string, form imageprovider.LayerForm) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.leaseCountLocked(ref)
+	return d.leaseCountLocked(leaseKey{ref: ref, form: normalizeForm(form)})
 }
 
 func exists(path string) bool {
@@ -130,7 +134,7 @@ func TestDriverLeaseLifecycle(t *testing.T) {
 	if got := snap.removed(); len(got) != 2 {
 		t.Errorf("removed %v after the last release, want both views", got)
 	}
-	if exists(d.imageWorkDir(ref)) {
+	if exists(d.imageWorkDir(ref, imageprovider.LayerForm_LAYER_FORM_DIRS)) {
 		t.Errorf("image work dir still exists after the last release")
 	}
 
@@ -249,14 +253,14 @@ func TestDriverIdleTTL(t *testing.T) {
 		// A new lease within the TTL reuses the image and stops the timer.
 		prepare(t, d, ref, "b")
 		time.Sleep(2 * time.Minute)
-		if !exists(d.imageWorkDir(ref)) {
+		if !exists(d.imageWorkDir(ref, imageprovider.LayerForm_LAYER_FORM_DIRS)) {
 			t.Fatal("leased image unmounted")
 		}
 
 		release(t, d, "b")
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
-		if exists(d.imageWorkDir(ref)) {
+		if exists(d.imageWorkDir(ref, imageprovider.LayerForm_LAYER_FORM_DIRS)) {
 			t.Error("image still mounted after the idle TTL")
 		}
 		if got := snap.removed(); len(got) != 2 {

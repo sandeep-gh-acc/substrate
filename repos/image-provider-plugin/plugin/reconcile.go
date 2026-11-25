@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	"github.com/ai-on-gke/image-provider-plugin/client"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
@@ -45,13 +46,15 @@ const (
 // persistedLease is what a restarted plugin needs to take over a mounted
 // image.
 type persistedLease struct {
-	ImageRef     string     `json:"imageRef"`
-	Digest       string     `json:"digest,omitempty"`
-	Config       *v1.Config `json:"config,omitempty"`
-	DiffIDs      []string   `json:"diffIDs,omitempty"`
-	LayerDigests []string   `json:"layerDigests,omitempty"`
-	SnapshotKeys []string   `json:"snapshotKeys,omitempty"`
-	LayerDirs    []string   `json:"layerDirs,omitempty"`
+	ImageRef     string                  `json:"imageRef"`
+	Form         imageprovider.LayerForm `json:"form,omitempty"`
+	Digest       string                  `json:"digest,omitempty"`
+	Config       *v1.Config              `json:"config,omitempty"`
+	DiffIDs      []string                `json:"diffIDs,omitempty"`
+	LayerDigests []string                `json:"layerDigests,omitempty"`
+	SnapshotKeys []string                `json:"snapshotKeys,omitempty"`
+	LayerDirs    []string                `json:"layerDirs,omitempty"`
+	ErofsLayers  []client.ErofsLayer     `json:"erofsLayers,omitempty"`
 }
 
 func writeLeaseMetadata(dir string, meta *persistedLease) error {
@@ -82,34 +85,43 @@ func readLeaseMetadata(dir string) (*persistedLease, error) {
 // state, and the leases on it wait for the flight: they are dropped if the
 // image is gone when it ends.
 func (d *Driver) ReconcileImages(ctx context.Context, active []*client.ActiveLease) error {
-	leaseRefs := make(map[string]string)
+	leaseRefs := make(map[string]leaseKey)
 	digests := make(map[string]string)
+	erofsDigests := make(map[string][]string)
 	for _, a := range active {
 		if a != nil && a.LeaseID != "" && a.ImageRef != "" {
-			leaseRefs[a.LeaseID] = a.ImageRef
+			form := normalizeForm(a.Form)
+			if !d.SupportsForm(form) {
+				continue
+			}
+			leaseRefs[a.LeaseID] = leaseKey{ref: a.ImageRef, form: form}
 			digests[a.LeaseID] = a.ImageDigest
+			if form == imageprovider.LayerForm_LAYER_FORM_EROFS && len(a.ErofsDigests) > 0 {
+				erofsDigests[a.LeaseID] = a.ErofsDigests
+			}
 		}
 	}
 
 	d.mu.Lock()
-	for id, ref := range d.leaseRefs {
-		if _, busy := d.inflight[ref]; busy {
-			leaseRefs[id] = ref
+	for id, key := range d.leaseRefs {
+		if _, busy := d.inflight[key]; busy {
+			leaseRefs[id] = key
 		}
 	}
-	restored := make(map[string]bool)
-	for id, ref := range leaseRefs {
-		if _, busy := d.inflight[ref]; busy || restored[ref] {
+	restored := make(map[leaseKey]bool)
+	for id, key := range leaseRefs {
+		if _, busy := d.inflight[key]; busy {
 			continue
 		}
-		workDir := d.imageWorkDir(ref)
-		lease := d.leases[ref]
+		workDir := d.imageWorkDir(key.ref, key.form)
+		lease := d.leases[key]
 		if lease == nil {
 			meta, err := readLeaseMetadata(workDir)
 			if err != nil {
 				slog.WarnContext(ctx, "Cannot restore the lease of an image in use",
 					slog.String("provider", d.name),
-					slog.String("image", ref),
+					slog.String("image", key.ref),
+					slog.String("form", key.form.String()),
 					slog.String("lease", id),
 					slog.Any("err", err))
 				delete(leaseRefs, id)
@@ -118,41 +130,61 @@ func (d *Driver) ReconcileImages(ctx context.Context, active []*client.ActiveLea
 			if want := digests[id]; want != "" && want != meta.Digest {
 				slog.WarnContext(ctx, "Not restoring a lease on another image digest",
 					slog.String("provider", d.name),
-					slog.String("image", ref),
+					slog.String("image", key.ref),
 					slog.String("lease", id),
 					slog.String("leaseDigest", want),
 					slog.String("restoredDigest", meta.Digest))
 				delete(leaseRefs, id)
 				continue
 			}
+			if wantErofs := erofsDigests[id]; len(wantErofs) > 0 && !matchesErofsDigests(meta.ErofsLayers, wantErofs) {
+				slog.WarnContext(ctx, "Not restoring an EROFS lease with mismatched layer digests",
+					slog.String("provider", d.name),
+					slog.String("image", key.ref),
+					slog.String("lease", id))
+				delete(leaseRefs, id)
+				continue
+			}
 			lease = &imageLease{
-				imageRef:     ref,
+				imageRef:     key.ref,
+				form:         key.form,
 				digest:       meta.Digest,
 				config:       meta.Config,
 				snapshotKeys: meta.SnapshotKeys,
 				layers:       meta.LayerDirs,
+				erofsLayers:  meta.ErofsLayers,
 				workDir:      workDir,
 			}
-			d.leases[ref] = lease
-			if meta.Config != nil && len(meta.DiffIDs) > 0 {
-				d.resolvedMeta[ref] = &resolvedImageMeta{
+			d.leases[key] = lease
+			if key.form == imageprovider.LayerForm_LAYER_FORM_DIRS && meta.Config != nil && len(meta.DiffIDs) > 0 {
+				d.resolvedMeta[key.ref] = &resolvedImageMeta{
 					digest:       meta.Digest,
 					config:       meta.Config,
 					diffIDs:      meta.DiffIDs,
 					layerDigests: meta.LayerDigests,
 				}
 			}
+		} else {
+			if want := digests[id]; want != "" && want != lease.digest {
+				delete(leaseRefs, id)
+				continue
+			}
+			if wantErofs := erofsDigests[id]; len(wantErofs) > 0 && !matchesErofsDigests(lease.erofsLayers, wantErofs) {
+				delete(leaseRefs, id)
+				continue
+			}
 		}
-		restored[ref] = true
+		restored[key] = true
 		stopIdleTimer(lease)
 	}
 	d.leaseRefs = leaseRefs
 	d.notifyDrainedLocked()
-	for ref := range restored {
+	for key := range restored {
 		slog.InfoContext(ctx, "Reconciled image leases",
 			slog.String("provider", d.name),
-			slog.String("image", ref),
-			slog.Int("leases", d.leaseCountLocked(ref)))
+			slog.String("image", key.ref),
+			slog.String("form", key.form.String()),
+			slog.Int("leases", d.leaseCountLocked(key)))
 	}
 
 	type teardown struct {
@@ -160,11 +192,11 @@ func (d *Driver) ReconcileImages(ctx context.Context, active []*client.ActiveLea
 		flight *inflightPrep
 	}
 	var orphans []teardown
-	for ref, lease := range d.leases {
-		if restored[ref] {
+	for key, lease := range d.leases {
+		if restored[key] {
 			continue
 		}
-		if _, busy := d.inflight[ref]; busy {
+		if _, busy := d.inflight[key]; busy {
 			continue
 		}
 		orphans = append(orphans, teardown{lease: lease, flight: d.beginLeaseTeardownLocked(lease)})
@@ -178,15 +210,15 @@ func (d *Driver) ReconcileImages(ctx context.Context, active []*client.ActiveLea
 	return nil
 }
 
-// dropImagelessLeasesLocked drops the leases on ref when the driver has no
-// image for it. A flight on ref calls it when it ends, since ReconcileImages
+// dropImagelessLeasesLocked drops the leases on key when the driver has no
+// image for it. A flight on key calls it when it ends, since ReconcileImages
 // keeps leases on an image in flight without checking it.
-func (d *Driver) dropImagelessLeasesLocked(ref string) {
-	if _, ok := d.leases[ref]; ok {
+func (d *Driver) dropImagelessLeasesLocked(key leaseKey) {
+	if _, ok := d.leases[key]; ok {
 		return
 	}
-	for id, r := range d.leaseRefs {
-		if r == ref {
+	for id, k := range d.leaseRefs {
+		if k == key {
 			delete(d.leaseRefs, id)
 		}
 	}
@@ -269,8 +301,8 @@ func (d *Driver) workDirInUseLocked(dir string) bool {
 			return true
 		}
 	}
-	for ref := range d.inflight {
-		if d.imageWorkDir(ref) == dir {
+	for key := range d.inflight {
+		if d.imageWorkDir(key.ref, key.form) == dir {
 			return true
 		}
 	}

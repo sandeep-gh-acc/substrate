@@ -58,19 +58,24 @@ func NewServer(driver *Driver) *Server {
 	return &Server{driver: driver}
 }
 
-// CanProvide reports whether the driver serves the image, and
-// PLUGIN_STATE_DRAINING once the driver drains.
+// CanProvide reports whether the driver serves the image in the requested form,
+// and PLUGIN_STATE_DRAINING once the driver drains.
 func (s *Server) CanProvide(ctx context.Context, req *imageprovider.CanProvideRequest) (*imageprovider.CanProvideResponse, error) {
-	ok, err := s.driver.CanProvide(ctx, &client.PrepareRequest{ImageRef: req.GetImageRef()})
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "%v", err)
+	form := normalizeForm(req.GetForm())
+	ok := s.driver.SupportsForm(form)
+	if ok {
+		var err error
+		ok, err = s.driver.CanProvide(ctx, &client.PrepareRequest{
+			ImageRef: req.GetImageRef(),
+			Form:     form,
+		})
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
 	}
 	state := imageprovider.PluginState_PLUGIN_STATE_SERVING
 	if s.driver.Draining() {
 		state = imageprovider.PluginState_PLUGIN_STATE_DRAINING
-	}
-	if !isDirsForm(req.GetForm()) {
-		ok = false
 	}
 	return &imageprovider.CanProvideResponse{
 		CanProvide:   ok,
@@ -79,37 +84,42 @@ func (s *Server) CanProvide(ctx context.Context, req *imageprovider.CanProvideRe
 	}, nil
 }
 
-// isDirsForm reports whether form asks for layer directories.
-func isDirsForm(form imageprovider.LayerForm) bool {
-	return form == imageprovider.LayerForm_LAYER_FORM_UNSPECIFIED || form == imageprovider.LayerForm_LAYER_FORM_DIRS
-}
-
-// holdsLease reports whether the driver holds the lease leaseID.
-func (d *Driver) holdsLease(leaseID string) bool {
+// leaseForm returns the layer form held for leaseID, if any.
+func (d *Driver) leaseForm(leaseID string) (imageprovider.LayerForm, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, ok := d.leaseRefs[leaseID]
-	return ok
+	key, ok := d.leaseRefs[leaseID]
+	if !ok {
+		return imageprovider.LayerForm_LAYER_FORM_UNSPECIFIED, false
+	}
+	return key.form, true
 }
 
 // PrepareImage prepares the image's layers and takes the lease on them. It
 // returns FailedPrecondition when the driver declines the image,
 // AlreadyExists when the lease is held for another image or form, and
-// Unimplemented for a layer form other than directories.
+// Unimplemented for an unsupported layer form.
 func (s *Server) PrepareImage(ctx context.Context, req *imageprovider.PrepareImageRequest) (*imageprovider.PrepareImageResponse, error) {
 	if req.GetImageRef() == "" || req.GetLeaseId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "image_ref and lease_id are required")
 	}
-	if !isDirsForm(req.GetForm()) {
-		if s.driver.holdsLease(req.GetLeaseId()) {
-			return nil, status.Errorf(codes.AlreadyExists, "lease %q is held in form %v", req.GetLeaseId(), imageprovider.LayerForm_LAYER_FORM_DIRS)
+	form := normalizeForm(req.GetForm())
+	if !s.driver.SupportsForm(form) {
+		if heldForm, ok := s.driver.leaseForm(req.GetLeaseId()); ok {
+			return nil, status.Errorf(codes.AlreadyExists, "lease %q is held in form %v", req.GetLeaseId(), heldForm)
 		}
-		return nil, status.Error(codes.Unimplemented, "only LAYER_FORM_DIRS is supported")
+		return nil, status.Errorf(codes.Unimplemented, "layer form %v is not supported", form)
 	}
-	if len(req.GetRequiredErofsDigests()) > 0 {
+	if len(req.GetRequiredErofsDigests()) > 0 && form != imageprovider.LayerForm_LAYER_FORM_EROFS {
 		return nil, status.Error(codes.InvalidArgument, "required_erofs_digests is only valid with LAYER_FORM_EROFS")
 	}
-	prepReq := &client.PrepareRequest{ImageRef: req.GetImageRef(), LeaseID: req.GetLeaseId(), AuthConfig: authConfig(req.GetAuth())}
+	prepReq := &client.PrepareRequest{
+		ImageRef:             req.GetImageRef(),
+		LeaseID:              req.GetLeaseId(),
+		Form:                 form,
+		RequiredErofsDigests: req.GetRequiredErofsDigests(),
+		AuthConfig:           authConfig(req.GetAuth()),
+	}
 	res, err := s.driver.PrepareImage(ctx, prepReq)
 	if errors.Is(err, client.ErrNotSupported) {
 		return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
@@ -124,31 +134,47 @@ func (s *Server) PrepareImage(ctx context.Context, req *imageprovider.PrepareIma
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "encoding image config: %v", err)
 	}
-	return &imageprovider.PrepareImageResponse{
+	resp := &imageprovider.PrepareImageResponse{
 		ImageDigest:  res.ImageDigest,
 		ConfigJson:   cfg,
 		ProviderName: res.ProviderName,
-		Layers: &imageprovider.PrepareImageResponse_LayerDirs{
+		AuthRefresh:  s.driver.authRefresh,
+	}
+	switch form {
+	case imageprovider.LayerForm_LAYER_FORM_DIRS:
+		resp.Layers = &imageprovider.PrepareImageResponse_LayerDirs{
 			LayerDirs: &imageprovider.LayerDirs{Dirs: res.LayerDirs},
-		},
-		AuthRefresh: s.driver.authRefresh,
-	}, nil
+		}
+	case imageprovider.LayerForm_LAYER_FORM_EROFS:
+		pbLayers := make([]*imageprovider.ErofsLayer, 0, len(res.ErofsLayers))
+		for _, l := range res.ErofsLayers {
+			pbLayers = append(pbLayers, &imageprovider.ErofsLayer{Path: l.Path, Digest: l.Digest})
+		}
+		resp.Layers = &imageprovider.PrepareImageResponse_ErofsLayers{
+			ErofsLayers: &imageprovider.ErofsLayers{Layers: pbLayers},
+		}
+	}
+	return resp, nil
 }
 
 // ReleaseImage releases a lease. It returns InvalidArgument when the image
-// digest or form does not match the lease. The driver only holds leases in
-// directory form, so a release in another form matches no lease it holds.
+// digest or form does not match the lease.
 func (s *Server) ReleaseImage(ctx context.Context, req *imageprovider.ReleaseImageRequest) (*imageprovider.ReleaseImageResponse, error) {
 	if req.GetLeaseId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "lease_id is required")
 	}
-	if !isDirsForm(req.GetForm()) {
-		if s.driver.holdsLease(req.GetLeaseId()) {
+	form := normalizeForm(req.GetForm())
+	if !s.driver.SupportsForm(form) {
+		if _, ok := s.driver.leaseForm(req.GetLeaseId()); ok {
 			return nil, status.Errorf(codes.InvalidArgument, "lease %q is not in form %v", req.GetLeaseId(), req.GetForm())
 		}
 		return &imageprovider.ReleaseImageResponse{}, nil
 	}
-	err := s.driver.ReleaseImage(ctx, &client.ReleaseRequest{LeaseID: req.GetLeaseId(), ImageDigest: req.GetImageDigest()})
+	err := s.driver.ReleaseImage(ctx, &client.ReleaseRequest{
+		LeaseID:     req.GetLeaseId(),
+		ImageDigest: req.GetImageDigest(),
+		Form:        form,
+	})
 	if errors.Is(err, errLeaseMismatch) {
 		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
@@ -159,12 +185,12 @@ func (s *Server) ReleaseImage(ctx context.Context, req *imageprovider.ReleaseIma
 }
 
 // ReconcileImages replaces the driver's leases with the leases in use. It
-// skips leases in a form other than directories, which the driver never
-// takes.
+// skips leases in a form the driver does not support.
 func (s *Server) ReconcileImages(ctx context.Context, req *imageprovider.ReconcileImagesRequest) (*imageprovider.ReconcileImagesResponse, error) {
 	active := make([]*client.ActiveLease, 0, len(req.GetActiveLeases()))
 	for _, l := range req.GetActiveLeases() {
-		if !isDirsForm(l.GetForm()) {
+		form := normalizeForm(l.GetForm())
+		if !s.driver.SupportsForm(form) {
 			slog.WarnContext(ctx, "Skipping a lease in a form the plugin does not serve",
 				slog.String("provider", s.driver.Name()),
 				slog.String("lease", l.GetLeaseId()),
@@ -172,9 +198,11 @@ func (s *Server) ReconcileImages(ctx context.Context, req *imageprovider.Reconci
 			continue
 		}
 		active = append(active, &client.ActiveLease{
-			LeaseID:     l.GetLeaseId(),
-			ImageRef:    l.GetImageRef(),
-			ImageDigest: l.GetImageDigest(),
+			LeaseID:      l.GetLeaseId(),
+			ImageRef:     l.GetImageRef(),
+			ImageDigest:  l.GetImageDigest(),
+			Form:         form,
+			ErofsDigests: l.GetErofsDigests(),
 		})
 	}
 	if err := s.driver.ReconcileImages(ctx, active); err != nil {

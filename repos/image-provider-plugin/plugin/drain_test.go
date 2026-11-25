@@ -21,6 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	"github.com/ai-on-gke/image-provider-plugin/client"
 )
 
@@ -39,7 +40,7 @@ func TestDriverDrain(t *testing.T) {
 		if !d.Draining() {
 			t.Error("Draining = false after Drain started")
 		}
-		if exists(d.imageWorkDir(idle)) {
+		if exists(d.imageWorkDir(idle, imageprovider.LayerForm_LAYER_FORM_DIRS)) {
 			t.Error("an idle image is still mounted while draining")
 		}
 		if canProvide(t, d, inUse) {
@@ -58,7 +59,7 @@ func TestDriverDrain(t *testing.T) {
 		if !<-drained {
 			t.Error("Drain = false after the last lease was released")
 		}
-		if exists(d.imageWorkDir(inUse)) {
+		if exists(d.imageWorkDir(inUse, imageprovider.LayerForm_LAYER_FORM_DIRS)) {
 			t.Error("an image is still mounted after its last lease was released while draining")
 		}
 	})
