@@ -30,20 +30,21 @@ import (
 
 func main() {
 	var (
-		listenSocket      = flag.String("listen-socket", plugin.DefaultListenSocket, "Unix socket to serve the plugin on")
-		snapshotterSocket = flag.String("snapshotter-socket", defaultSnapshotterSocket, "Unix socket of containerd-gcfs-grpc")
-		keychainSocket    = flag.String("keychain-socket", defaultKeychainSocket, "Unix socket of the gcfsd keychain service")
-		workDir           = flag.String("work-dir", "", "Work directory for image leases (default "+plugin.DefaultBaseWorkDir+"/"+providerName+")")
-		namespace         = flag.String("namespace", plugin.DefaultNamespace, "containerd namespace sent to containerd-gcfs-grpc")
-		snapshotterName   = flag.String("snapshotter-name", "gcfs", "Snapshotter name sent in snapshot requests")
-		idleTTL           = flag.Duration("idle-ttl", plugin.DefaultLeaseIdleTTL, "How long to keep an unused image mounted")
-		declineTTL        = flag.Duration("decline-ttl", plugin.DefaultDeclineTTL, "How long to remember an image the plugin cannot serve")
-		listableTimeout   = flag.Duration("listable-timeout", plugin.DefaultListableTimeout, "How long to wait for a mounted layer to become listable")
-		startupTimeout    = flag.Duration("startup-timeout", plugin.DefaultStartupTimeout, "How long to wait at startup for containerd-gcfs-grpc and gcfsd")
-		drainTimeout      = flag.Duration("drain-timeout", plugin.DefaultDrainTimeout, "How long to wait after SIGTERM for image leases to end")
-		drainCompleteFile = flag.String("drain-complete-file", plugin.DefaultDrainCompleteFile, "File to write once draining finishes")
-		probe             = flag.Bool("probe", false, "Check that the plugin on --listen-socket is ready and exit")
-		credentialRenewal = flag.String("credential-renewal", plugin.CredentialRenewalClient, "Who keeps registry credentials fresh: \"client\" refreshes them with RefreshAuth, \"self\" renews them with the plugin's own keychain")
+		listenSocket        = flag.String("listen-socket", plugin.DefaultListenSocket, "Unix socket to serve the plugin on")
+		snapshotterSocket   = flag.String("snapshotter-socket", defaultSnapshotterSocket, "Unix socket of containerd-gcfs-grpc")
+		keychainSocket      = flag.String("keychain-socket", defaultKeychainSocket, "Unix socket of the gcfsd keychain service")
+		workDir             = flag.String("work-dir", "", "Work directory for image leases (default "+plugin.DefaultBaseWorkDir+"/"+providerName+")")
+		namespace           = flag.String("namespace", plugin.DefaultNamespace, "containerd namespace sent to containerd-gcfs-grpc")
+		snapshotterName     = flag.String("snapshotter-name", "gcfs", "Snapshotter name sent in snapshot requests")
+		idleTTL             = flag.Duration("idle-ttl", plugin.DefaultLeaseIdleTTL, "How long to keep an unused image mounted")
+		declineTTL          = flag.Duration("decline-ttl", plugin.DefaultDeclineTTL, "How long to remember an image the plugin cannot serve")
+		listableTimeout     = flag.Duration("listable-timeout", plugin.DefaultListableTimeout, "How long to wait for a mounted layer to become listable")
+		startupTimeout      = flag.Duration("startup-timeout", plugin.DefaultStartupTimeout, "How long to wait at startup for containerd-gcfs-grpc and gcfsd")
+		drainTimeout        = flag.Duration("drain-timeout", plugin.DefaultDrainTimeout, "How long to wait after SIGTERM for image leases to end")
+		drainCompleteFile   = flag.String("drain-complete-file", plugin.DefaultDrainCompleteFile, "File to write once draining finishes")
+		probe               = flag.Bool("probe", false, "Check that the plugin on --listen-socket is ready and exit")
+		credentialRenewal   = flag.String("credential-renewal", plugin.CredentialRenewalClient, "Who keeps registry credentials fresh: \"client\" refreshes them with RefreshAuth, \"self\" renews them with the plugin's own keychain")
+		warmupErofsMetadata = flag.Bool("erofs-warmup-metadata", false, "Sequentially read the EROFS metadata region [0..metadata_bytes) into page cache on cold mount")
 	)
 	flag.Parse()
 
@@ -77,8 +78,9 @@ func main() {
 		opts = append(opts, plugin.WithWorkDir(*workDir))
 	}
 	d, err := newRiptideDriver(config{
-		KeychainSocket: *keychainSocket,
-		DriverOpts:     opts,
+		KeychainSocket:      *keychainSocket,
+		WarmupErofsMetadata: *warmupErofsMetadata,
+		DriverOpts:          opts,
 	})
 	if err != nil {
 		slog.Error("Failed to start the Riptide plugin", slog.Any("err", err))

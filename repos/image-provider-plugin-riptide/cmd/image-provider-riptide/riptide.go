@@ -63,6 +63,11 @@ type config struct {
 	// KeychainClient replaces the client dialed on KeychainSocket.
 	KeychainClient riptidekeychain.KeychainClient
 
+	// WarmupErofsMetadata prefetches the contiguous EROFS metadata region
+	// [0..metadata_bytes) on a cold ACE-cooked EROFS mount so subsequent
+	// directory/inode lookups hit page cache instead of remote read RPCs.
+	WarmupErofsMetadata bool
+
 	// DriverOpts are passed to plugin.NewDriver.
 	DriverOpts []plugin.Option
 }
@@ -74,13 +79,15 @@ type pushedCreds struct {
 
 // riptideDriver serves images through containerd-gcfs-grpc and pushes each
 // image's registry credentials to gcfsd's keychain, which gcfsd uses to
-// fetch the layers.
+// fetch the layers. It supports both LAYER_FORM_DIRS (traditional multi-layer
+// OCI images) and LAYER_FORM_EROFS (ACE-cooked single-layer EROFS images).
 type riptideDriver struct {
 	*plugin.Driver
 
-	keychainSocket string
-	keychainConn   *grpc.ClientConn
-	keychain       riptidekeychain.KeychainClient
+	keychainSocket      string
+	keychainConn        *grpc.ClientConn
+	keychain            riptidekeychain.KeychainClient
+	warmupErofsMetadata bool
 
 	mu     sync.Mutex
 	pushed map[string]pushedCreds
@@ -88,8 +95,9 @@ type riptideDriver struct {
 
 func newRiptideDriver(cfg config) (*riptideDriver, error) {
 	d := &riptideDriver{
-		keychain: cfg.KeychainClient,
-		pushed:   make(map[string]pushedCreds),
+		keychain:            cfg.KeychainClient,
+		warmupErofsMetadata: cfg.WarmupErofsMetadata,
+		pushed:              make(map[string]pushedCreds),
 	}
 	if d.keychain == nil {
 		if cfg.KeychainSocket == "" {
@@ -106,6 +114,10 @@ func newRiptideDriver(cfg config) (*riptideDriver, error) {
 	}
 
 	opts := append([]plugin.Option{
+		plugin.WithSupportedForms(
+			imageprovider.LayerForm_LAYER_FORM_DIRS,
+			imageprovider.LayerForm_LAYER_FORM_EROFS,
+		),
 		plugin.WithLayerMounter(d.mountLayers),
 		plugin.WithWarmHitHook(d.onWarmHit),
 		plugin.WithAuthRefresh(imageprovider.AuthRefresh_AUTH_REFRESH_REQUIRED),
@@ -139,6 +151,44 @@ func (d *riptideDriver) probe(context.Context) error {
 }
 
 func (d *riptideDriver) mountLayers(ctx context.Context, env *plugin.MountEnv) (*plugin.MountedLayers, error) {
+	cooked := isCookedErofsImage(env.Config, len(env.ChainInfos))
+	if env.Form == imageprovider.LayerForm_LAYER_FORM_EROFS {
+		if !cooked {
+			return nil, fmt.Errorf("image %s is not a cooked single-layer EROFS image: %w", env.ImageRef, client.ErrNotSupported)
+		}
+		if err := d.pushCreds(ctx, env.CanonicalRef, env.ImageRef, env.AuthConfig, true); err != nil {
+			return nil, err
+		}
+		mounted, err := plugin.StandardMountLayers(ctx, env)
+		if err != nil {
+			return mounted, err
+		}
+		if len(mounted.MountDirs) != 1 {
+			return mounted, fmt.Errorf("expected 1 mounted view for cooked EROFS image %s, got %d", env.ImageRef, len(mounted.MountDirs))
+		}
+		fallbackDigest := env.ChainInfos[0].ChainID
+		verified, err := validateCookedErofsView(mounted.MountDirs[0], fallbackDigest)
+		if err != nil {
+			return mounted, fmt.Errorf("validating cooked EROFS image %s: %w", env.ImageRef, err)
+		}
+		if d.warmupErofsMetadata && verified.Meta.MetadataBytes > 0 {
+			warmed := warmupErofsMetadata(ctx, verified.ImagePath, verified.Meta.MetadataBytes)
+			slog.InfoContext(ctx, "Warmed cooked EROFS metadata region",
+				slog.String("image", env.CanonicalRef),
+				slog.Uint64("warmedBytes", warmed),
+				slog.Uint64("metadataBytes", verified.Meta.MetadataBytes))
+		}
+		mounted.ErofsLayers = []client.ErofsLayer{{
+			Path:   verified.ImagePath,
+			Digest: verified.ImageDigest,
+		}}
+		mounted.ConfigOverride = verified.Config
+		return mounted, nil
+	}
+
+	if cooked {
+		return nil, fmt.Errorf("image %s is a cooked EROFS image; request LAYER_FORM_EROFS: %w", env.ImageRef, client.ErrNotSupported)
+	}
 	// Without its credentials gcfsd would fail the image's reads inside the
 	// actor, so fail the mount and let atelet use its image cache.
 	if err := d.pushCreds(ctx, env.CanonicalRef, env.ImageRef, env.AuthConfig, true); err != nil {
