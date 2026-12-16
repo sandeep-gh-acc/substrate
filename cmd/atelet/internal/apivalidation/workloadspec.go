@@ -21,9 +21,11 @@ package apivalidation
 
 import (
 	"context"
+	"fmt"
 
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/resources"
+	"go.ate.dev/substrate/internal/volumeoverlay"
 	"k8s.io/apimachinery/pkg/api/operation"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -34,18 +36,47 @@ import (
 // dangling mount is refused at the RPC edge rather than after atelet has
 // already reset the actor's directories and mounted its external volumes.
 func ValidateCustom_WorkloadSpec(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *ateletpb.WorkloadSpec) field.ErrorList {
-	declared := sets.New[string]()
+	declared := make(map[string]*ateletpb.Volume, len(value.GetVolumes()))
 	for _, vol := range value.GetVolumes() {
-		declared.Insert(vol.GetName())
+		declared[vol.GetName()] = vol
 	}
 	var errs field.ErrorList
+	for i, vol := range value.GetVolumes() {
+		ovl := vol.GetOverlay()
+		if ovl == nil {
+			continue
+		}
+		ovlPath := fldPath.Child("volumes").Index(i).Child("overlay")
+		lowerName := ovl.GetLowerVolume()
+		upperName := ovl.GetUpperVolume()
+		if lowerName != "" {
+			if lowerVol, ok := declared[lowerName]; !ok {
+				errs = append(errs, field.Invalid(ovlPath.Child("lower_volume"), lowerName, "must reference a volume declared in the spec"))
+			} else if lowerVol.GetExternal() == nil {
+				errs = append(errs, field.Invalid(ovlPath.Child("lower_volume"), lowerName, "must reference an external volume"))
+			}
+		}
+		if upperName != "" {
+			if upperVol, ok := declared[upperName]; !ok {
+				errs = append(errs, field.Invalid(ovlPath.Child("upper_volume"), upperName, "must reference a volume declared in the spec"))
+			} else if upperVol.GetExternal() == nil {
+				errs = append(errs, field.Invalid(ovlPath.Child("upper_volume"), upperName, "must reference an external volume"))
+			}
+		}
+		if lowerName != "" && upperName != "" && lowerName == upperName {
+			errs = append(errs, field.Invalid(ovlPath.Child("upper_volume"), upperName, "must differ from lower_volume"))
+		}
+		if sz := ovl.GetImageSizeBytes(); sz != 0 && sz < volumeoverlay.MinImageSizeBytes {
+			errs = append(errs, field.Invalid(ovlPath.Child("image_size_bytes"), sz, fmt.Sprintf("must be 0 (default) or at least %d bytes", volumeoverlay.MinImageSizeBytes)))
+		}
+	}
 	for i, ctr := range value.GetContainers() {
 		for j, mount := range ctr.GetVolumeMounts() {
 			name := mount.GetName()
 			if name == "" {
 				continue // required is enforced by tags
 			}
-			if !declared.Has(name) {
+			if _, ok := declared[name]; !ok {
 				errs = append(errs, field.Invalid(
 					fldPath.Child("containers").Index(i).Child("volume_mounts").Index(j).Child("name"),
 					name, "must reference a volume declared in the spec"))

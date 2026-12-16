@@ -741,7 +741,7 @@ message Volume {
   // +k8s:format=k8s-short-name
   string name = 1;
 
-  // Exactly one of durable_dir / external / system_info / image / empty_dir must be set.
+  // Exactly one of durable_dir / external / system_info / image / empty_dir / overlay must be set.
   //
   // +k8s:optional
   // +k8s:unionMember
@@ -762,6 +762,27 @@ message Volume {
   // +k8s:optional
   // +k8s:unionMember
   EmptyDirVolumeSource empty_dir = 6;
+
+  // +k8s:optional
+  // +k8s:unionMember
+  OverlayVolumeSource overlay = 7;
+}
+
+// OverlayVolumeSource instructs atelet to compose lower_volume (read-only
+// lowerdir) with a sparse loopback ext4 filesystem backed by upper_volume
+// (upperdir + workdir) using a host Linux overlayfs mount.
+message OverlayVolumeSource {
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string lower_volume = 1;
+
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string upper_volume = 2;
+
+  // +k8s:optional
+  // +k8s:minimum=0
+  int64 image_size_bytes = 3;
 }
 
 message VolumeMount {

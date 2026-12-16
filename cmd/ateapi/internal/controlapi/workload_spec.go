@@ -94,6 +94,29 @@ func workloadSpecFromActorTemplate(actorTemplate *ateapi.ActorTemplate, actor *a
 				},
 			})
 
+		case vol.GetOverlay() != nil && isGoldenActor(actor, actorTemplate):
+			if !isVolumeDirectlyMounted(vol.GetName(), actorTemplate) {
+				continue
+			}
+			workloadSpec.Volumes = append(workloadSpec.Volumes, &ateletpb.Volume{
+				Name:     vol.GetName(),
+				EmptyDir: &ateletpb.EmptyDirVolumeSource{},
+			})
+
+		case vol.GetOverlay() != nil:
+			if !isVolumeDirectlyMounted(vol.GetName(), actorTemplate) {
+				continue
+			}
+			ovl := vol.GetOverlay()
+			workloadSpec.Volumes = append(workloadSpec.Volumes, &ateletpb.Volume{
+				Name: vol.GetName(),
+				Overlay: &ateletpb.OverlayVolumeSource{
+					LowerVolume:    ovl.GetLowerVolume(),
+					UpperVolume:    ovl.GetUpperVolume(),
+					ImageSizeBytes: ovl.GetImageSizeBytes(),
+				},
+			})
+
 		case vol.GetExternal().GetTemplate() != nil, vol.GetExternal().GetRef() != nil:
 			continue // appended by appendExternalVolumes from the actor's status
 
@@ -187,12 +210,31 @@ func appendExternalVolumes(workloadSpec *ateletpb.WorkloadSpec, template *ateapi
 	return nil
 }
 
-func isVolumeMounted(volumeName string, template *ateapi.ActorTemplate) bool {
+func isVolumeDirectlyMounted(volumeName string, template *ateapi.ActorTemplate) bool {
 	for _, ctr := range template.GetContainers() {
 		for _, mount := range ctr.GetVolumeMounts() {
 			if mount.GetName() == volumeName {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// isVolumeMounted reports whether volumeName is mounted by any container
+// directly, or referenced as the lower_volume or upper_volume of a mounted
+// overlay volume.
+func isVolumeMounted(volumeName string, template *ateapi.ActorTemplate) bool {
+	if isVolumeDirectlyMounted(volumeName, template) {
+		return true
+	}
+	for _, vol := range template.GetVolumes() {
+		ovl := vol.GetOverlay()
+		if ovl == nil {
+			continue
+		}
+		if (ovl.GetLowerVolume() == volumeName || ovl.GetUpperVolume() == volumeName) && isVolumeDirectlyMounted(vol.GetName(), template) {
+			return true
 		}
 	}
 	return false

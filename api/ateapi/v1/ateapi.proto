@@ -1654,8 +1654,8 @@ message Volume {
   // +k8s:format=k8s-short-name
   string name = 1;
 
-  // Exactly one of durable_dir / external / image / system_info must be
-  // set.
+  // Exactly one of durable_dir / external / image / system_info / overlay must
+  // be set.
   //
   // +k8s:optional
   // +k8s:unionMember
@@ -1678,6 +1678,43 @@ message Volume {
   // +k8s:optional
   // +k8s:unionMember
   ImageVolumeSource image = 5;
+
+  // overlay composes a read-only lower external volume (e.g. a shared RWX
+  // Filestore base) with a tiny per-actor upper external volume (storing a
+  // sparse loopback ext4 image) via a host Linux overlayfs mount.
+  //
+  // +ate:preview=ExternalVolumes
+  // +k8s:ifDisabled(ExternalVolumes)=+k8s:forbidden
+  // +k8s:optional
+  // +k8s:unionMember
+  OverlayVolumeSource overlay = 6;
+}
+
+// OverlayVolumeSource defines a host-level copy-on-write overlayfs volume
+// composed from two external volumes declared in the same ActorTemplate:
+// lower_volume as the read-only lowerdir and upper_volume as the backing store
+// for a sparse loopback ext4 filesystem holding overlayfs upperdir and workdir.
+message OverlayVolumeSource {
+  // lower_volume names an external volume in this template used as the
+  // read-only lower layer (e.g. an external.ref RWX Filestore volume).
+  //
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string lower_volume = 1;
+
+  // upper_volume names an external volume in this template that stores the
+  // sparse loopback ext4 image (upper.ext4) for copy-on-write deltas.
+  //
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string upper_volume = 2;
+
+  // image_size_bytes sets the logical size of the sparse ext4 image created
+  // inside upper_volume on first resume. Defaults to 512 MiB when 0.
+  //
+  // +k8s:optional
+  // +k8s:minimum=0
+  int64 image_size_bytes = 3;
 }
 
 // ExternalVolumeSource is a CSI volume provisioned for the actor from a template.

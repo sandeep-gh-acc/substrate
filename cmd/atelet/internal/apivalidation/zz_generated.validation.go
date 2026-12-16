@@ -1821,6 +1821,110 @@ func Validate_ObjectStorage(
 	return errs
 }
 
+// Validate_OverlayVolumeSource validates an instance of OverlayVolumeSource according
+// to declarative validation rules in the API schema.
+func Validate_OverlayVolumeSource(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *ateletpb.OverlayVolumeSource) (errs field.ErrorList) {
+
+	{ // field ateletpb.OverlayVolumeSource.LowerVolume
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.ShortName(ctx, op, fldPath, obj, oldObj); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *ateletpb.OverlayVolumeSource) *string {
+				return &oldObj.LowerVolume
+			})
+		errs = append(errs, fn(fldPath.Child("lower_volume"), &obj.LowerVolume, oldVal, oldObj != nil)...)
+	}
+
+	{ // field ateletpb.OverlayVolumeSource.UpperVolume
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.ShortName(ctx, op, fldPath, obj, oldObj); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *ateletpb.OverlayVolumeSource) *string {
+				return &oldObj.UpperVolume
+			})
+		errs = append(errs, fn(fldPath.Child("upper_volume"), &obj.UpperVolume, oldVal, oldObj != nil)...)
+	}
+
+	{ // field ateletpb.OverlayVolumeSource.ImageSizeBytes
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *int64,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.Minimum(ctx, op, fldPath, obj, oldObj, 0); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *ateletpb.OverlayVolumeSource) *int64 {
+				return &oldObj.ImageSizeBytes
+			})
+		errs = append(errs, fn(fldPath.Child("image_size_bytes"), &obj.ImageSizeBytes, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
 // Validate_PromoteSnapshotRequest validates an instance of PromoteSnapshotRequest according
 // to declarative validation rules in the API schema.
 func Validate_PromoteSnapshotRequest(
@@ -4025,7 +4129,7 @@ func Validate_VersionedSandboxCompat(
 	return errs
 }
 
-var unionMembershipFor_go_ate_dev_substrate_internal_proto_ateletpb_Volume_ = validate.NewUnionMembership(validate.NewUnionMember("durable_dir"), validate.NewUnionMember("external"), validate.NewUnionMember("system_info"), validate.NewUnionMember("image"), validate.NewUnionMember("empty_dir"))
+var unionMembershipFor_go_ate_dev_substrate_internal_proto_ateletpb_Volume_ = validate.NewUnionMembership(validate.NewUnionMember("durable_dir"), validate.NewUnionMember("external"), validate.NewUnionMember("system_info"), validate.NewUnionMember("image"), validate.NewUnionMember("empty_dir"), validate.NewUnionMember("overlay"))
 
 // Validate_Volume validates an instance of Volume according
 // to declarative validation rules in the API schema.
@@ -4063,6 +4167,12 @@ func Validate_Volume(
 				return false
 			}
 			return obj.EmptyDir != nil
+		},
+		func(obj *ateletpb.Volume) bool {
+			if obj == nil {
+				return false
+			}
+			return obj.Overlay != nil
 		}); len(e) != 0 {
 		errs = append(errs, e...)
 	}
@@ -4243,6 +4353,36 @@ func Validate_Volume(
 				return oldObj.EmptyDir
 			})
 		errs = append(errs, fn(fldPath.Child("empty_dir"), obj.EmptyDir, oldVal, oldObj != nil)...)
+	}
+
+	{ // field ateletpb.Volume.Overlay
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *ateletpb.OverlayVolumeSource,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if ateDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_OverlayVolumeSource(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *ateletpb.Volume) *ateletpb.OverlayVolumeSource {
+				return oldObj.Overlay
+			})
+		errs = append(errs, fn(fldPath.Child("overlay"), obj.Overlay, oldVal, oldObj != nil)...)
 	}
 
 	return errs

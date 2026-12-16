@@ -102,8 +102,11 @@ func (s *ServiceImpl) CreateActor(ctx context.Context, inActor *ateapi.Actor) (*
 			if volume.GetExternal().GetRef() != nil {
 				return nil, apierror.FailedPrecondition("Tag cloning does not support ActorTemplates that reference an ExternalVolume")
 			}
+			if volume.GetOverlay() != nil {
+				return nil, apierror.FailedPrecondition("Tag cloning does not support ActorTemplates with overlay volumes")
+			}
 		}
-	case templateHasExternalVolumeRef(template):
+	case templateHasExternalVolumeRef(template) || templateHasOverlayVolume(template):
 		// TODO(shared-volumes): remove this bypass and seed from the golden tag once runsc no longer compares host-derived mount options on restore; see docs/csi-volumes.md.
 	default:
 		tagRef = template.GetStatus().GetGoldenSnapshotStatus().GetGoldenTag()

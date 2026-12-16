@@ -68,6 +68,7 @@ import (
 	"go.ate.dev/substrate/internal/version"
 	"go.ate.dev/substrate/internal/volume"
 	"go.ate.dev/substrate/internal/volume/csi"
+	"go.ate.dev/substrate/internal/volumeoverlay"
 	"go.ate.dev/substrate/pkg/client/clientset/versioned"
 	"go.ate.dev/substrate/pkg/client/informers/externalversions"
 	"go.ate.dev/substrate/pkg/objectstorage"
@@ -738,6 +739,7 @@ type Atelet struct {
 	instruments           *Instruments
 	mu                    sync.RWMutex
 	volumePlugins         map[string]volume.VolumePluginWorkerPlane
+	volumeOverlay         volumeoverlay.Manager
 	csiDriverConfigGetter csi.CSIDriverConfigGetter
 	systemInfoVolumes     *systemInfoVolumeRefresher
 
@@ -809,6 +811,7 @@ func NewService(
 		snapshotScratchDir:    ateletpath.SnapshotScratchDir,
 		instruments:           instruments,
 		volumePlugins:         volumePlugins,
+		volumeOverlay:         volumeoverlay.NewManager(),
 		csiDriverConfigGetter: csiDriverConfigGetter,
 		systemInfoVolumes:     systemInfoVolumes,
 		snapshots:             snapshots,
@@ -2303,7 +2306,7 @@ func buildWorkerWorkloadSpec(spec *ateletpb.WorkloadSpec, containerSpecs []*atew
 					Name:      volName,
 					MountPath: vm.GetMountPath(),
 				})
-			case vol.GetExternal() != nil, vol.GetEmptyDir() != nil:
+			case vol.GetExternal() != nil, vol.GetEmptyDir() != nil, vol.GetOverlay() != nil:
 				extMounts = append(extMounts, &ateworkerpb.VolumeMount{
 					Name:      volName,
 					MountPath: vm.GetMountPath(),

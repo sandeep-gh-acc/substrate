@@ -21,6 +21,7 @@ import (
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/resources"
+	"go.ate.dev/substrate/internal/volumeoverlay"
 	"k8s.io/apimachinery/pkg/api/operation"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -63,9 +64,38 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 	if value.GetGoldenEgressPolicy() != nil && value.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() == ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
 		errs = append(errs, field.Forbidden(fldPath.Child("golden_egress_policy"), "requires golden snapshots to be enabled"))
 	}
-	declared := make(map[string]bool, len(value.GetVolumes()))
+	declared := make(map[string]*ateapi.Volume, len(value.GetVolumes()))
 	for _, vol := range value.GetVolumes() {
-		declared[vol.GetName()] = true
+		declared[vol.GetName()] = vol
+	}
+	for i, vol := range value.GetVolumes() {
+		ovl := vol.GetOverlay()
+		if ovl == nil {
+			continue
+		}
+		ovlPath := fldPath.Child("volumes").Index(i).Child("overlay")
+		lowerName := ovl.GetLowerVolume()
+		upperName := ovl.GetUpperVolume()
+		if lowerName != "" {
+			if lowerVol, ok := declared[lowerName]; !ok {
+				errs = append(errs, field.Invalid(ovlPath.Child("lower_volume"), lowerName, "must reference a volume declared in the template"))
+			} else if lowerVol.GetExternal() == nil {
+				errs = append(errs, field.Invalid(ovlPath.Child("lower_volume"), lowerName, "must reference an external volume"))
+			}
+		}
+		if upperName != "" {
+			if upperVol, ok := declared[upperName]; !ok {
+				errs = append(errs, field.Invalid(ovlPath.Child("upper_volume"), upperName, "must reference a volume declared in the template"))
+			} else if upperVol.GetExternal() == nil {
+				errs = append(errs, field.Invalid(ovlPath.Child("upper_volume"), upperName, "must reference an external volume"))
+			}
+		}
+		if lowerName != "" && upperName != "" && lowerName == upperName {
+			errs = append(errs, field.Invalid(ovlPath.Child("upper_volume"), upperName, "must differ from lower_volume"))
+		}
+		if sz := ovl.GetImageSizeBytes(); sz != 0 && sz < volumeoverlay.MinImageSizeBytes {
+			errs = append(errs, field.Invalid(ovlPath.Child("image_size_bytes"), sz, fmt.Sprintf("must be 0 (default) or at least %d bytes", volumeoverlay.MinImageSizeBytes)))
+		}
 	}
 	for i, ctr := range value.GetContainers() {
 		for j, mount := range ctr.GetVolumeMounts() {
@@ -73,7 +103,7 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 			if name == "" {
 				continue // required is enforced by tags
 			}
-			if !declared[name] {
+			if _, ok := declared[name]; !ok {
 				errs = append(errs, field.Invalid(
 					fldPath.Child("containers").Index(i).Child("volume_mounts").Index(j).Child("name"),
 					name, "must reference a volume declared in the template"))

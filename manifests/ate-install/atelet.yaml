@@ -254,23 +254,14 @@ spec:
         - --drain-delay=0s
         - --drain-timeout=5m
         - --objectstore-plugin-socket=/run/objectstore-plugin/node.sock
-        # atelet does no mounts, netlink, device, or namespace operations (those
-        # live in the worker pod) — it only reads/writes the
-        # /var/lib/ate hostPath as root. CAP_DAC_OVERRIDE is for one thing:
-        # emptying a directory a non-root actor created in its 0777 durable dir.
-        # It is owned by the actor's uid, typically 0755, so root has no write
-        # access to it and resetActorDirs fails after every checkpoint.
-        # runAsUser is pinned explicitly rather than relying on the base image's
-        # default user.
+        # Prototype: privileged + Bidirectional /var/lib/ate propagation allows
+        # atelet to attach /dev/loopN for upper.ext4 and mount kernel overlayfs
+        # at /var/lib/ate/actors/<uid>/volumes/<overlayVol>, which unprivileged
+        # ateworker pods see automatically via HostToContainer propagation.
         securityContext:
-          allowPrivilegeEscalation: false
+          privileged: true
           runAsUser: 0
           runAsGroup: 0
-          capabilities:
-            drop:
-            - ALL
-            add:
-            - DAC_OVERRIDE
         # Keep per-node reservations small; omit limits to allow usage to grow
         # with the number of hosted actors.
         resources:
@@ -326,11 +317,12 @@ spec:
           initialDelaySeconds: 10
           periodSeconds: 10
         volumeMounts:
-        # HostToContainer so we also see mounts made under /var/lib/ate after
-        # the pod starts, e.g. a snapshots disk or CSI volumes.
+        # Bidirectional so host overlayfs mounts created by atelet under
+        # /var/lib/ate/actors/<uid>/volumes/<vol> propagate to the host and
+        # into unprivileged ateworker pods (HostToContainer).
         - name: ate-base
           mountPath: /var/lib/ate
-          mountPropagation: HostToContainer
+          mountPropagation: Bidirectional
         - name: objectstore-plugin
           mountPath: /run/objectstore-plugin
         - name: podidentity

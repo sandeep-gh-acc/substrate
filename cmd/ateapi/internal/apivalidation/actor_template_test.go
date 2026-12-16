@@ -910,6 +910,22 @@ func TestValidateActorTemplate(t *testing.T) {
 		want:            field.ErrorList{field.Forbidden(field.NewPath("volumes").Index(0).Child("external"), "")},
 		wantWithPreview: map[string]field.ErrorList{"ALL": {field.Invalid(field.NewPath("volumes").Index(0).Child("external", "template", "storage_class_name"), nil, "").WithOrigin("format=k8s-long-name")}},
 	}, {
+		name: "overlay volume gate",
+		mutate: func(tmpl *ateapi.ActorTemplate) {
+			tmpl.Volumes = []*ateapi.Volume{
+				{Name: "base", External: &ateapi.ExternalVolumeSource{Ref: &ateapi.ExternalVolumeRef{Name: "shared-base"}}},
+				{Name: "delta", External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{CapacityBytes: 1 << 30, StorageClassName: "fifa-sc"}}},
+				{Name: "workspace", Overlay: &ateapi.OverlayVolumeSource{LowerVolume: "base", UpperVolume: "delta", ImageSizeBytes: 512 << 20}},
+			}
+			tmpl.Containers[0].VolumeMounts = []*ateapi.VolumeMount{{Name: "workspace", MountPath: "/workspace"}}
+		},
+		want: field.ErrorList{
+			field.Forbidden(field.NewPath("volumes").Index(0).Child("external"), ""),
+			field.Forbidden(field.NewPath("volumes").Index(1).Child("external"), ""),
+			field.Forbidden(field.NewPath("volumes").Index(2).Child("overlay"), ""),
+		},
+		wantWithPreview: map[string]field.ErrorList{"ALL": nil},
+	}, {
 		name: "valid resources",
 		mutate: func(tmpl *ateapi.ActorTemplate) {
 			tmpl.Containers[0].Resources = &ateapi.ResourceRequirements{Limits: resources.CPUMemory(500, 2<<30)}
@@ -971,4 +987,78 @@ func validActorTemplate(mutations ...func(*ateapi.ActorTemplate)) *ateapi.ActorT
 		m(template)
 	}
 	return template
+}
+
+func TestValidateCreateActorTemplateRequest_OverlayVolumes(t *testing.T) {
+	preview.InitForTest(t, string(preview.GateExternalVolumes))
+	ctx := context.Background()
+
+	tests := []struct {
+		name      string
+		mutate    func(*ateapi.ActorTemplate)
+		wantField string
+	}{
+		{
+			name: "valid overlay over shared ref and per-actor template",
+			mutate: func(tmpl *ateapi.ActorTemplate) {
+				tmpl.Volumes = []*ateapi.Volume{
+					{Name: "base", External: &ateapi.ExternalVolumeSource{Ref: &ateapi.ExternalVolumeRef{Name: "shared-base"}}},
+					{Name: "delta", External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{CapacityBytes: 1 << 30, StorageClassName: "fifa-sc"}}},
+					{Name: "workspace", Overlay: &ateapi.OverlayVolumeSource{LowerVolume: "base", UpperVolume: "delta", ImageSizeBytes: 512 << 20}},
+				}
+				tmpl.Containers[0].VolumeMounts = []*ateapi.VolumeMount{{Name: "workspace", MountPath: "/workspace"}}
+			},
+		},
+		{
+			name: "lower and upper must differ",
+			mutate: func(tmpl *ateapi.ActorTemplate) {
+				tmpl.Volumes = []*ateapi.Volume{
+					{Name: "base", External: &ateapi.ExternalVolumeSource{Ref: &ateapi.ExternalVolumeRef{Name: "shared-base"}}},
+					{Name: "workspace", Overlay: &ateapi.OverlayVolumeSource{LowerVolume: "base", UpperVolume: "base"}},
+				}
+			},
+			wantField: "actor_template.volumes[1].overlay.upper_volume",
+		},
+		{
+			name: "lower must be external",
+			mutate: func(tmpl *ateapi.ActorTemplate) {
+				tmpl.Volumes = []*ateapi.Volume{
+					{Name: "local", DurableDir: &ateapi.DurableDirVolumeSource{}},
+					{Name: "delta", External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{CapacityBytes: 1 << 30, StorageClassName: "fifa-sc"}}},
+					{Name: "workspace", Overlay: &ateapi.OverlayVolumeSource{LowerVolume: "local", UpperVolume: "delta"}},
+				}
+			},
+			wantField: "actor_template.volumes[2].overlay.lower_volume",
+		},
+		{
+			name: "image_size_bytes below minimum",
+			mutate: func(tmpl *ateapi.ActorTemplate) {
+				tmpl.Volumes = []*ateapi.Volume{
+					{Name: "base", External: &ateapi.ExternalVolumeSource{Ref: &ateapi.ExternalVolumeRef{Name: "shared-base"}}},
+					{Name: "delta", External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{CapacityBytes: 1 << 30, StorageClassName: "fifa-sc"}}},
+					{Name: "workspace", Overlay: &ateapi.OverlayVolumeSource{LowerVolume: "base", UpperVolume: "delta", ImageSizeBytes: 1024}},
+				}
+			},
+			wantField: "actor_template.volumes[2].overlay.image_size_bytes",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(tc.mutate)}
+			errs := ValidateCreateActorTemplateRequest(ctx, req)
+			if tc.wantField == "" {
+				if len(errs) != 0 {
+					t.Fatalf("unexpected errors: %v", errs)
+				}
+				return
+			}
+			for _, e := range errs {
+				if e.Field == tc.wantField {
+					return
+				}
+			}
+			t.Fatalf("expected error on field %q, got: %v", tc.wantField, errs)
+		})
+	}
 }

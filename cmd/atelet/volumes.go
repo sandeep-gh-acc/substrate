@@ -25,11 +25,22 @@ import (
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/volume"
 	"go.ate.dev/substrate/internal/volume/csi"
+	"go.ate.dev/substrate/internal/volumeoverlay"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
+func (s *Atelet) overlayManager() volumeoverlay.Manager {
+	if s.volumeOverlay != nil {
+		return s.volumeOverlay
+	}
+	return volumeoverlay.NewManager()
+}
+
 func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volumes []*ateletpb.Volume) error {
+	// Pass 1: mount all EmptyDir and External CSI volumes first so that any
+	// overlay volume's lower_volume and upper_volume are mounted on disk before
+	// Pass 2 layers loop-ext4 + overlayfs on top.
 	for _, vol := range volumes {
 		// Given that external volumes has been in the codebase for a while and
 		// its preview-ness is solely around the API, and that the impact of
@@ -65,6 +76,34 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volu
 			return fmt.Errorf("failed to mount volume %q to %q: %w", ext.GetStorageVolumeId(), hostPath, err)
 		}
 	}
+
+	// Pass 2: mount host overlayfs volumes backed by the CSI mounts from Pass 1.
+	var mountedOverlays []volumeoverlay.UnmountConfig
+	for _, vol := range volumes {
+		ovl := vol.GetOverlay()
+		if ovl == nil {
+			continue
+		}
+		cfg := volumeoverlay.MountConfig{
+			LowerDir:        ateletpath.ExternalVolumeHostPath(actorUID, ovl.GetLowerVolume()),
+			UpperBackingDir: ateletpath.ExternalVolumeHostPath(actorUID, ovl.GetUpperVolume()),
+			StateDir:        ateletpath.OverlayVolumeStateDir(actorUID, vol.GetName()),
+			MergedDir:       ateletpath.ExternalVolumeHostPath(actorUID, vol.GetName()),
+			ImageSizeBytes:  ovl.GetImageSizeBytes(),
+		}
+		if _, err := s.overlayManager().Mount(ctx, cfg); err != nil {
+			for i := len(mountedOverlays) - 1; i >= 0; i-- {
+				if rbErr := s.overlayManager().Unmount(ctx, mountedOverlays[i]); rbErr != nil {
+					slog.WarnContext(ctx, "Failed to roll back overlay mount", slog.String("merged", mountedOverlays[i].MergedDir), slog.Any("error", rbErr))
+				}
+			}
+			return fmt.Errorf("failed to mount overlay volume %q: %w", vol.GetName(), err)
+		}
+		mountedOverlays = append(mountedOverlays, volumeoverlay.UnmountConfig{
+			StateDir:  cfg.StateDir,
+			MergedDir: cfg.MergedDir,
+		})
+	}
 	return nil
 }
 
@@ -80,6 +119,27 @@ func resetEmptyDir(hostPath string) error {
 
 func (s *Atelet) unmountExternalVolumes(ctx context.Context, actorUID string, volumes []*ateletpb.Volume) error {
 	var errs []error
+	// Pass 1: unmount host overlayfs volumes FIRST so ext4 syncfs + umount +
+	// loop detach finish releasing upper.ext4 before CSI unmounts the backing
+	// NFS/external volumes.
+	blockedBacking := make(map[string]bool)
+	for _, vol := range volumes {
+		ovl := vol.GetOverlay()
+		if ovl == nil {
+			continue
+		}
+		cfg := volumeoverlay.UnmountConfig{
+			StateDir:  ateletpath.OverlayVolumeStateDir(actorUID, vol.GetName()),
+			MergedDir: ateletpath.ExternalVolumeHostPath(actorUID, vol.GetName()),
+		}
+		if err := s.overlayManager().Unmount(ctx, cfg); err != nil {
+			errs = append(errs, fmt.Errorf("failed to unmount overlay volume %q: %w", vol.GetName(), err))
+			blockedBacking[ovl.GetLowerVolume()] = true
+			blockedBacking[ovl.GetUpperVolume()] = true
+		}
+	}
+
+	// Pass 2: unmount External CSI volumes.
 	for _, vol := range volumes {
 		// Given that external volumes has been in the codebase for a while and
 		// its preview-ness is solely around the API, and that the impact of
@@ -88,6 +148,12 @@ func (s *Atelet) unmountExternalVolumes(ctx context.Context, actorUID string, vo
 		// mount/unmount logic.
 		ext := vol.GetExternal()
 		if ext == nil {
+			continue
+		}
+		if blockedBacking[vol.GetName()] {
+			slog.WarnContext(ctx, "Skipping CSI unmount because an overlay referencing this volume failed to unmount",
+				slog.String("volume_name", vol.GetName()),
+				slog.String("volume_id", ext.GetStorageVolumeId()))
 			continue
 		}
 		hostPath := ateletpath.ExternalVolumeHostPath(actorUID, vol.GetName())

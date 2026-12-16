@@ -704,3 +704,64 @@ func TestWorkloadSpecBorrowedVolume(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkloadSpecOverlayVolume(t *testing.T) {
+	template := &ateapi.ActorTemplate{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "space-abc", Name: "tmpl-cow", Uid: "tmpl-cow-uid"},
+		Volumes: []*ateapi.Volume{
+			{Name: "base", External: &ateapi.ExternalVolumeSource{Ref: &ateapi.ExternalVolumeRef{Name: "shared-base"}}},
+			{Name: "delta", External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{StorageClassName: "fifa-sc", CapacityBytes: 1 << 30}}},
+			{Name: "workspace", Overlay: &ateapi.OverlayVolumeSource{LowerVolume: "base", UpperVolume: "delta", ImageSizeBytes: 512 << 20}},
+		},
+		Containers: []*ateapi.Container{{
+			Name: "main",
+			// Container mounts ONLY the merged overlay; lower/upper are hidden from the sandbox.
+			VolumeMounts: []*ateapi.VolumeMount{
+				{Name: "workspace", MountPath: "/workspace"},
+			},
+		}},
+	}
+
+	t.Run("user actor includes overlay and both backing external volumes", func(t *testing.T) {
+		actor := &ateapi.Actor{
+			Metadata: &ateapi.ResourceMetadata{Atespace: "space-abc", Name: "actor-a"},
+			Status: &ateapi.ActorStatus{ExternalVolumes: &ateapi.ExternalVolumes{Volumes: []*ateapi.ExternalVolumeStatus{
+				{Name: "base", ExternalVolumeName: "shared-base", StorageVolumeId: "fifa-base-id", VolumeType: "filestore.csi.storage.gke.io"},
+				{Name: "delta", StorageVolumeId: "fifa-delta-id", VolumeType: "filestore.csi.storage.gke.io"},
+			}}},
+		}
+		got, err := workloadSpecFromActorTemplate(template, actor, nil)
+		if err != nil {
+			t.Fatalf("workloadSpecFromActorTemplate: %v", err)
+		}
+		want := []*ateletpb.Volume{
+			{Name: "workspace", Overlay: &ateletpb.OverlayVolumeSource{LowerVolume: "base", UpperVolume: "delta", ImageSizeBytes: 512 << 20}},
+			{Name: "base", External: &ateletpb.ExternalVolumeSource{StorageVolumeId: "fifa-base-id", VolumeType: "filestore.csi.storage.gke.io"}},
+			{Name: "delta", External: &ateletpb.ExternalVolumeSource{StorageVolumeId: "fifa-delta-id", VolumeType: "filestore.csi.storage.gke.io"}},
+		}
+		if diff := cmp.Diff(want, got.GetVolumes(), protocmp.Transform()); diff != "" {
+			t.Errorf("volumes mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("golden actor substitutes EmptyDir for overlay and shared ref", func(t *testing.T) {
+		golden := &ateapi.Actor{
+			Metadata: &ateapi.ResourceMetadata{Atespace: "space-abc", Name: "tmpl-cow-uid"},
+			Status: &ateapi.ActorStatus{ExternalVolumes: &ateapi.ExternalVolumes{Volumes: []*ateapi.ExternalVolumeStatus{
+				{Name: "delta", StorageVolumeId: "fifa-delta-golden", VolumeType: "filestore.csi.storage.gke.io"},
+			}}},
+		}
+		got, err := workloadSpecFromActorTemplate(template, golden, nil)
+		if err != nil {
+			t.Fatalf("workloadSpecFromActorTemplate: %v", err)
+		}
+		want := []*ateletpb.Volume{
+			{Name: "base", EmptyDir: &ateletpb.EmptyDirVolumeSource{}},
+			{Name: "workspace", EmptyDir: &ateletpb.EmptyDirVolumeSource{}},
+			{Name: "delta", External: &ateletpb.ExternalVolumeSource{StorageVolumeId: "fifa-delta-golden", VolumeType: "filestore.csi.storage.gke.io"}},
+		}
+		if diff := cmp.Diff(want, got.GetVolumes(), protocmp.Transform()); diff != "" {
+			t.Errorf("volumes mismatch (-want +got):\n%s", diff)
+		}
+	})
+}

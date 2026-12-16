@@ -241,6 +241,24 @@ func ExternalVolumeHostPath(actorUID, volumeName string) string {
 	)
 }
 
+// OverlayStateDir holds host-side loopback ext4 mountpoints and loop device
+// metadata for an actor's overlay volumes, outside ExternalVolumeMountsDir so
+// they are never exposed to the sandbox.
+func OverlayStateDir(actorUID string) string {
+	return filepath.Join(
+		ActorPath(actorUID),
+		"overlay-state",
+	)
+}
+
+// OverlayVolumeStateDir returns the state directory for one overlay volume.
+func OverlayVolumeStateDir(actorUID, volumeName string) string {
+	return filepath.Join(
+		OverlayStateDir(actorUID),
+		volumeName,
+	)
+}
+
 // ActorDirs is the directory set atelet passes to worker for an actor. worker
 // takes these from the request rather than deriving them from the actor UID.
 func ActorDirs(actorUID string) *ateworkerpb.ActorDirs {

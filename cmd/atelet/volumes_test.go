@@ -29,6 +29,7 @@ import (
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/volume"
+	"go.ate.dev/substrate/internal/volumeoverlay"
 	"go.ate.dev/substrate/pkg/client/clientset/versioned/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -559,5 +560,139 @@ func TestResetEmptyDirClearsPreviousContents(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("dir still has %d entries after reset", len(entries))
+	}
+}
+
+type fakeOverlayManager struct {
+	events       *[]string
+	mountErr     error
+	unmountErr   error
+	mountedCfgs  []volumeoverlay.MountConfig
+	unmountCfgs  []volumeoverlay.UnmountConfig
+}
+
+func (f *fakeOverlayManager) Mount(_ context.Context, cfg volumeoverlay.MountConfig) (volumeoverlay.MountStats, error) {
+	if f.events != nil {
+		*f.events = append(*f.events, "overlay-mount:"+filepath.Base(cfg.MergedDir))
+	}
+	f.mountedCfgs = append(f.mountedCfgs, cfg)
+	if f.mountErr != nil {
+		return volumeoverlay.MountStats{}, f.mountErr
+	}
+	return volumeoverlay.MountStats{}, nil
+}
+
+func (f *fakeOverlayManager) Unmount(_ context.Context, cfg volumeoverlay.UnmountConfig) error {
+	if f.events != nil {
+		*f.events = append(*f.events, "overlay-unmount:"+filepath.Base(cfg.MergedDir))
+	}
+	f.unmountCfgs = append(f.unmountCfgs, cfg)
+	return f.unmountErr
+}
+
+type recordingWorkerPlugin struct {
+	events *[]string
+}
+
+func (r *recordingWorkerPlugin) MountVolume(_ context.Context, req volume.MountVolumeRequest) error {
+	*r.events = append(*r.events, "csi-mount:"+req.VolumeID)
+	return nil
+}
+
+func (r *recordingWorkerPlugin) UnmountVolume(_ context.Context, req volume.UnmountVolumeRequest) error {
+	*r.events = append(*r.events, "csi-unmount:"+req.VolumeID)
+	return nil
+}
+
+func TestOverlayVolumeMountAndUnmountOrdering(t *testing.T) {
+	useTempNodeDirs(t)
+	ctx := context.Background()
+	actorUID := "actor-ovl-1"
+
+	// Intentionally put the overlay volume BEFORE its backing CSI volumes in the
+	// slice to verify Pass 1/Pass 2 ordering is independent of slice order.
+	vols := []*ateletpb.Volume{
+		{
+			Name: "workspace",
+			Overlay: &ateletpb.OverlayVolumeSource{
+				LowerVolume:    "base",
+				UpperVolume:    "delta",
+				ImageSizeBytes: 128 << 20,
+			},
+		},
+		{
+			Name: "base",
+			External: &ateletpb.ExternalVolumeSource{
+				StorageVolumeId: "fifa-base",
+				VolumeType:      "filestore.csi.storage.gke.io",
+			},
+		},
+		{
+			Name: "delta",
+			External: &ateletpb.ExternalVolumeSource{
+				StorageVolumeId: "fifa-delta",
+				VolumeType:      "filestore.csi.storage.gke.io",
+			},
+		},
+	}
+
+	var events []string
+	ovlMgr := &fakeOverlayManager{events: &events}
+	s := &Atelet{
+		volumePlugins: map[string]volume.VolumePluginWorkerPlane{
+			"filestore.csi.storage.gke.io": &recordingWorkerPlugin{events: &events},
+		},
+		volumeOverlay: ovlMgr,
+	}
+
+	if err := s.mountExternalVolumes(ctx, actorUID, vols); err != nil {
+		t.Fatalf("mountExternalVolumes: %v", err)
+	}
+	if err := s.unmountExternalVolumes(ctx, actorUID, vols); err != nil {
+		t.Fatalf("unmountExternalVolumes: %v", err)
+	}
+
+	wantEvents := []string{
+		"csi-mount:fifa-base",
+		"csi-mount:fifa-delta",
+		"overlay-mount:workspace",
+		"overlay-unmount:workspace",
+		"csi-unmount:fifa-base",
+		"csi-unmount:fifa-delta",
+	}
+	if len(events) != len(wantEvents) {
+		t.Fatalf("events = %v, want %v", events, wantEvents)
+	}
+	for i := range wantEvents {
+		if events[i] != wantEvents[i] {
+			t.Errorf("events[%d] = %q, want %q (all=%v)", i, events[i], wantEvents[i], events)
+		}
+	}
+
+	if len(ovlMgr.mountedCfgs) != 1 {
+		t.Fatalf("mountedCfgs = %d, want 1", len(ovlMgr.mountedCfgs))
+	}
+	gotCfg := ovlMgr.mountedCfgs[0]
+	if gotCfg.LowerDir != ateletpath.ExternalVolumeHostPath(actorUID, "base") {
+		t.Errorf("LowerDir = %q, want %q", gotCfg.LowerDir, ateletpath.ExternalVolumeHostPath(actorUID, "base"))
+	}
+	if gotCfg.UpperBackingDir != ateletpath.ExternalVolumeHostPath(actorUID, "delta") {
+		t.Errorf("UpperBackingDir = %q, want %q", gotCfg.UpperBackingDir, ateletpath.ExternalVolumeHostPath(actorUID, "delta"))
+	}
+	if gotCfg.MergedDir != ateletpath.ExternalVolumeHostPath(actorUID, "workspace") {
+		t.Errorf("MergedDir = %q, want %q", gotCfg.MergedDir, ateletpath.ExternalVolumeHostPath(actorUID, "workspace"))
+	}
+	if gotCfg.StateDir != ateletpath.OverlayVolumeStateDir(actorUID, "workspace") {
+		t.Errorf("StateDir = %q, want %q", gotCfg.StateDir, ateletpath.OverlayVolumeStateDir(actorUID, "workspace"))
+	}
+
+	// If overlay unmount fails, backing CSI volumes must NOT be unmounted.
+	events = nil
+	ovlMgr.unmountErr = errors.New("overlay busy")
+	if err := s.unmountExternalVolumes(ctx, actorUID, vols); err == nil {
+		t.Fatal("expected unmountExternalVolumes error when overlay unmount fails")
+	}
+	if len(events) != 1 || events[0] != "overlay-unmount:workspace" {
+		t.Errorf("expected backing CSI unmounts to be skipped after overlay unmount failure, got events=%v", events)
 	}
 }

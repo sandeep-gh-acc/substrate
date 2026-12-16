@@ -58,14 +58,41 @@ func removeEmptyVolumeDirs(actorUID string) error {
 	return nil
 }
 
+// removeEmptyOverlayStateDirs removes empty overlay state directories without
+// recursing through a still-live ext4 mountpoint.
+func removeEmptyOverlayStateDirs(actorUID string) error {
+	overlayDir := ateletpath.OverlayStateDir(actorUID)
+	entries, err := os.ReadDir(overlayDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("while reading overlay-state dir: %w", err)
+	}
+	for _, entry := range entries {
+		volState := filepath.Join(overlayDir, entry.Name())
+		_ = os.Remove(filepath.Join(volState, "upper-fs"))
+		if err := os.Remove(volState); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("while removing overlay-state dir %q: %w", volState, err)
+		}
+	}
+	if err := os.Remove(overlayDir); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("while removing overlay-state root %q: %w", overlayDir, err)
+	}
+	return nil
+}
+
 // ResetActorDirs empties the actor's directories and leaves them in place for
 // its next activation. Use RemoveActorDirs when the actor will not come back.
 func ResetActorDirs(actorUID string) error {
 	if err := ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return err
 	}
-	// Do not call RemoveAll on volume directories in case the unmount failed.
-	// We do not want to delete mount content.
+	// Do not call RemoveAll on volume or overlay-state directories in case an
+	// unmount failed. We do not want to delete mount content.
+	if err := removeEmptyOverlayStateDirs(actorUID); err != nil {
+		return err
+	}
 	return removeEmptyVolumeDirs(actorUID)
 }
 
@@ -109,6 +136,9 @@ func ResetActorDirsKeepingVolumes(actorUID string) error {
 // snapshot-state.json, refusing to proceed while an external volume mount
 // directory is still populated.
 func RemoveActorFilesExceptState(actorUID string) error {
+	if err := removeEmptyOverlayStateDirs(actorUID); err != nil {
+		return err
+	}
 	if err := removeEmptyVolumeDirs(actorUID); err != nil {
 		return err
 	}
